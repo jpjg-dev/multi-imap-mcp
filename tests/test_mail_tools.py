@@ -205,9 +205,13 @@ def test_total_respects_exact_time_and_marks_text_conditions_as_estimate(h):
     since = (T0 + timedelta(minutes=30)).isoformat()
     result = h.ok("search_messages", account="kakao", since=since)["results"][0]
     assert result["total"] == 4 and result["total_is_estimate"] is False
-    # 글자 조건은 헤더를 다 받아 봐야 정확히 셀 수 있으므로 근삿값으로 표시한다.
+    # 글자 조건이 있어도 첫 쪽에서 후보를 끝까지 훑었으면 정확한 수를 준다.
     result = h.ok("search_messages", account="kakao", subject_contains="견적")["results"][0]
-    assert result["total_is_estimate"] is True and result["total"] >= 1
+    assert (result["total"], result["total_is_estimate"], result["remaining"]) == (1, False, 0)
+    # 다 훑지 못했으면(limit에 먼저 닿음) 후보 수를 상한값으로 준다.
+    result = h.ok("search_messages", account="kakao", from_contains="example", limit=1)
+    result = result["results"][0]
+    assert result["total_is_estimate"] is True and result["total"] == 5
 
 
 def test_cursor_misuse(h):

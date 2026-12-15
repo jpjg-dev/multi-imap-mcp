@@ -111,8 +111,8 @@ class AccountMessages(BaseModel):
     total: int | None = None  # 조건에 맞는 전체 메일 수
     total_pages: int | None = None  # total을 이번 limit으로 나눈 쪽 수
     remaining: int | None = None  # 이번 쪽 뒤에 아직 확인하지 않은 메일 수
-    # 글자 조건(보낸이·제목)이 있으면 total은 "최대 이만큼"인 근삿값이다.
-    # 글자 비교는 헤더를 받아 봐야 정확해서, 전부 받아 보지 않는 한 셀 수 없기 때문이다.
+    # 글자 조건(보낸이·제목)이 있고 첫 쪽에서 후보를 다 확인하지 못했으면 total은
+    # "최대 이만큼"인 상한값이다. 글자 비교는 헤더를 받아 봐야 해서 다 보기 전에는 셀 수 없다.
     total_is_estimate: bool = False
     error: str | None = None
 

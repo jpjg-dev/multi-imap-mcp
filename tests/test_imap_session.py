@@ -17,9 +17,8 @@ RECEIVED = datetime(2026, 12, 1, 18, 0, tzinfo=UTC)
 class RecordingClient:
     """IMAPClient 대역. 받은 호출을 calls에 남긴다."""
 
-    def __init__(self, reject_charset: bool = False, missing: bool = False) -> None:
+    def __init__(self, missing: bool = False) -> None:
         self.calls: list = []
-        self._reject_charset = reject_charset
         self._missing = missing
 
     def list_folders(self):
@@ -37,8 +36,6 @@ class RecordingClient:
 
     def search(self, criteria, charset=None):
         self.calls.append(("search", criteria, charset))
-        if charset and self._reject_charset:
-            raise IMAPClientError("BADCHARSET")
         return [3, 1, 2]
 
     def fetch(self, uids, items):
@@ -105,13 +102,16 @@ def test_fetch_uses_peek_so_messages_stay_unread():
     assert len(summaries) == 2 and summaries[0].has_attachments is False
 
 
-def test_korean_search_falls_back_when_server_rejects_charset():
-    client = RecordingClient(reject_charset=True)
-    query = SearchQuery(since=date(2026, 12, 1), subject_text="견적", unseen=True)
+def test_search_sends_only_date_and_unseen_conditions():
+    # 글자 조건은 서버에 보내지 않는다. 카카오는 인코딩된 제목을 풀지 않고 비교해 0건을 준다.
+    client = RecordingClient()
+    query = SearchQuery(since=date(2026, 12, 1), before=date(2026, 12, 3), unseen=True)
     assert MailboxSession(client).search(query) == [3, 1, 2]
-    first, second = [c for c in client.calls if c[0] == "search"]
-    assert first[2] == "UTF-8" and "SUBJECT" in first[1]
-    assert second[2] is None and "SUBJECT" not in second[1] and "UNSEEN" in second[1]
+    assert client.calls[-1] == (
+        "search",
+        ["SINCE", date(2026, 12, 1), "BEFORE", date(2026, 12, 3), "UNSEEN"],
+        None,
+    )
 
 
 def test_empty_query_searches_all():

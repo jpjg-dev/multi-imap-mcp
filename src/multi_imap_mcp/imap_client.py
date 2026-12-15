@@ -50,17 +50,17 @@ class FolderEntry:
 
 @dataclass(frozen=True)
 class SearchQuery:
-    """서버에 보낼 검색 조건. 날짜 단위라 서비스가 시각으로 다시 거른다."""
+    """서버에 보낼 검색 조건. 날짜 단위라 서비스가 시각으로 다시 거른다.
+
+    보낸이·제목 같은 글자 조건은 일부러 없다. 카카오 IMAP 서버는 FROM·SUBJECT 검색을
+    거절하지 않으면서, 인코딩된(RFC 2047) 제목과 이름을 풀지 않고 비교해 빈 결과를 돌려준다
+    (2026-12-15 실제 계정 확인: "개발", "JAVA" 모두 0건). 오류가 아니라 틀린 결과라
+    대비할 수도 없으므로, 글자 조건은 서비스가 헤더를 풀어 직접 거른다.
+    """
 
     since: date | None = None
     before: date | None = None
-    from_text: str | None = None
-    subject_text: str | None = None
     unseen: bool = False
-
-    @property
-    def has_text(self) -> bool:
-        return bool(self.from_text or self.subject_text)
 
 
 @dataclass(frozen=True)
@@ -127,21 +127,7 @@ class MailboxSession:
         return int(response[b"UIDVALIDITY"])
 
     def search(self, query: SearchQuery) -> list[int]:
-        """조건에 맞는 UID 목록. 한글 조건을 서버가 거절하면 글자 조건을 빼고 다시 찾는다.
-
-        글자 조건은 서비스가 어차피 다시 거르므로, 빼고 찾아도 결과가 틀리지 않고 느려질 뿐이다.
-        카카오·네이버가 UTF-8 검색을 지원하는지 실제 계정으로 확인하지 못해 이렇게 대비한다.
-        """
-        if query.has_text:
-            try:
-                return self._search(query, with_text=True)
-            except IMAPClientAbortError:
-                raise
-            except IMAPClientError:
-                pass
-        return self._search(query, with_text=False)
-
-    def _search(self, query: SearchQuery, with_text: bool) -> list[int]:
+        """날짜·읽음 조건에 맞는 UID 목록."""
         criteria: list = []
         if query.since:
             criteria += ["SINCE", query.since]
@@ -149,14 +135,7 @@ class MailboxSession:
             criteria += ["BEFORE", query.before]
         if query.unseen:
             criteria.append("UNSEEN")
-        charset = None
-        if with_text:
-            for key, value in (("FROM", query.from_text), ("SUBJECT", query.subject_text)):
-                if value:
-                    criteria += [key, value]
-                    if not value.isascii():
-                        charset = "UTF-8"
-        return list(self._client.search(criteria or ["ALL"], charset=charset))
+        return list(self._client.search(criteria or ["ALL"]))
 
     def fetch_dates(self, uids: list[int]) -> dict[int, datetime]:
         """수신 시각만 가져온다. 헤더보다 훨씬 가벼워 검색 결과 전체에 써도 부담이 적다."""

@@ -124,8 +124,6 @@ class _Filter:
             since=(self.since - timedelta(days=1)).date() if self.since else None,
             # BEFORE는 "그 날짜보다 앞"이라 그날 자체가 빠진다. 시간대 차이까지 감안해 이틀 넓힌다.
             before=(self.before + timedelta(days=2)).date() if self.before else None,
-            from_text=self.from_text,
-            subject_text=self.subject_text,
             unseen=unseen,
         )
 
@@ -310,6 +308,11 @@ class MailService:
             self._summary(target.name, folder, validity, mail, header, previews.get(mail.uid))
             for mail, header in picked
         ]
+        estimate = job.filter.has_text
+        if estimate and position is None and examined == len(uids):
+            # 첫 쪽에서 후보를 끝까지 훑었다면 글자 조건에 맞는 수를 정확히 안다.
+            # 상한값(후보 수)보다 이 값이 AI의 판단에 훨씬 쓸모 있다.
+            total, estimate = len(picked), False
         return AccountMessages(
             account=target.name,
             folder=folder,
@@ -318,7 +321,7 @@ class MailService:
             total=total,
             total_pages=-(-total // job.limit),  # 올림 나눗셈
             remaining=len(uids) - examined,
-            total_is_estimate=job.filter.has_text,
+            total_is_estimate=estimate,
         )
 
     def _scan(
