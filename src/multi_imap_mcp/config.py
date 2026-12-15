@@ -42,6 +42,9 @@ class Account(BaseModel):
     port: int = 993  # IMAP over SSL 기본 포트
     user: str  # 로그인 아이디(보통 메일 주소)
     password: SecretStr  # 앱 비밀번호
+    # 접근 정책의 원문 값. 해석과 검증은 policy 모듈이 한다(이 모듈은 읽기만 책임진다).
+    allow: str | None = None  # IMAP_<N>_ALLOW. 비우면 MCP_ALLOW를 따른다
+    folders: str | None = None  # IMAP_<N>_FOLDERS. 비우면 INBOX만
 
     @field_validator("name")
     @classmethod
@@ -98,6 +101,8 @@ class AccountRegistry:
                 port=int(env.get(prefix + "PORT") or 993),
                 user=env[prefix + "USER"].strip(),
                 password=SecretStr(env[prefix + "PASS"]),
+                allow=env.get(prefix + "ALLOW"),
+                folders=env.get(prefix + "FOLDERS"),
             )
         except ValidationError as exc:
             # pydantic 오류 원문에는 입력값이 들어 있으므로 사유만 꺼내 쓴다.
@@ -131,6 +136,7 @@ class ServerSettings(BaseSettings):
     mcp_allowed_hosts: str = ""  # 허용할 Host 헤더 목록(쉼표 구분). 비우면 제한 없음
     port: int = 8000  # 서버가 열 포트. Render는 PORT를 직접 넣어 준다
     imap_timeout_seconds: float = Field(default=20, gt=0)  # IMAP 접속·응답 대기 한도
+    mcp_allow: str = ""  # 모든 계정에 적용할 기능 목록. 비우면 read. 검증은 policy 모듈이 한다
 
     @field_validator("mcp_api_key")
     @classmethod
@@ -151,3 +157,26 @@ class ServerSettings(BaseSettings):
     def allowed_hosts(self) -> list[str]:
         """쉼표로 구분된 문자열을 목록으로 바꾼다."""
         return [h.strip() for h in self.mcp_allowed_hosts.split(",") if h.strip()]
+
+
+class Limits(BaseModel):
+    """응답 크기와 인자 범위의 상한.
+
+    사용자가 명시적으로 승인하지 않은 권장값이라 바꾸기 쉽게 한곳에 모았다.
+    값을 바꾸면 도구 설명과 검증이 함께 따라간다.
+    """
+
+    model_config = {"frozen": True}
+
+    preview_chars: int = 200  # search_messages의 미리보기 길이
+    search_limit_default: int = 20  # 계정당 기본 건수
+    search_limit_max: int = 50  # 계정당 최대 건수
+    # 검색 한 번에 헤더를 훑어볼 최대 메일 수. 조건이 까다로워 결과가 적어도 응답 시간을
+    # 묶어 두기 위해서다. 넘으면 다음 커서로 이어 간다.
+    search_scan_max: int = 500
+    get_messages_max_ids: int = 10  # get_messages 한 번에 받을 수 있는 메일 수
+    body_chars_default: int = 8000  # 메일 한 통당 본문 기본 상한
+    body_chars_min: int = 500
+    body_chars_max: int = 50000
+    # 첨부 이미지 한 개의 최대 크기(바이트). base64로 바뀌면 1.33배가 되어 응답에 실린다.
+    attachment_max_bytes: int = 5 * 1024 * 1024

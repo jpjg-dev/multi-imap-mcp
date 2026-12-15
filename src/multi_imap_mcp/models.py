@@ -1,12 +1,14 @@
 """도구가 AI에게 돌려주는 응답 모델.
 
 여기 정의한 모양이 그대로 MCP 도구의 출력 스키마가 된다.
-계정 정보(메일 주소, 비밀번호)는 어떤 모델에도 넣지 않는다.
+계정 정보(로그인 아이디, 비밀번호)는 어떤 모델에도 넣지 않는다. 계정은 별칭으로만 가리킨다.
 """
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class AccountStatus(BaseModel):
@@ -21,3 +23,107 @@ class AccountList(BaseModel):
     """list_accounts 도구의 응답."""
 
     accounts: list[AccountStatus]
+
+
+class Folder(BaseModel):
+    """폴더 하나. name은 다른 도구의 folder 인자에 그대로 넣는다."""
+
+    name: str
+    role: str | None = None
+
+
+class FolderList(BaseModel):
+    """list_folders 도구의 응답."""
+
+    account: str
+    folders: list[Folder]
+
+
+class Address(BaseModel):
+    """보낸이·받는이 한 명."""
+
+    name: str | None = None
+    address: str
+
+
+class MessageSummary(BaseModel):
+    """목록의 메일 한 통."""
+
+    # 필드 이름 from은 파이썬 예약어라 from_로 두고, 응답에서는 from으로 내보낸다.
+    # 도구 응답의 텍스트 사본도 같은 이름을 쓰도록 직렬화 기본값을 별칭으로 둔다.
+    model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
+
+    id: str
+    message_id: str | None = None
+    account: str
+    folder: str
+    subject: str
+    from_: Address | None = Field(default=None, alias="from")
+    to: list[Address]
+    date: str  # 서버 수신 시각, 시간대가 포함된 ISO 8601
+    seen: bool
+    flagged: bool
+    size_bytes: int
+    has_attachments: bool
+    preview: str | None = None
+
+
+class Body(BaseModel):
+    """정리한 본문."""
+
+    text: str
+    source: Literal["plain", "html", "none"]
+    total_chars: int
+    truncated: bool
+    next_offset: int | None = None
+    image_only: bool
+
+
+class Attachment(BaseModel):
+    """첨부 또는 본문 내 이미지 한 개. part를 get_attachment에 넘긴다."""
+
+    part: str
+    filename: str | None = None
+    content_type: str
+    size_bytes: int
+    inline: bool
+
+
+class Message(MessageSummary):
+    """본문까지 포함한 메일 한 통."""
+
+    cc: list[Address]
+    reply_to: Address | None = None
+    in_reply_to: str | None = None
+    body: Body
+    attachments: list[Attachment]
+
+
+class AccountMessages(BaseModel):
+    """search_messages 결과 중 계정 하나의 묶음. 실패하면 error에 원인 코드가 들어간다."""
+
+    account: str
+    folder: str
+    messages: list[MessageSummary]
+    next_cursor: str | None = None
+    error: str | None = None
+
+
+class SearchResult(BaseModel):
+    """search_messages 도구의 응답."""
+
+    results: list[AccountMessages]
+
+
+class MessageError(BaseModel):
+    """get_messages에서 가져오지 못한 메일 한 통과 그 이유."""
+
+    id: str
+    error: str
+
+
+class MessageBatch(BaseModel):
+    """get_messages 도구의 응답."""
+
+    messages: list[Message]
+    errors: list[MessageError]

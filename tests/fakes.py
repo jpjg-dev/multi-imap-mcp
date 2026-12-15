@@ -1,0 +1,205 @@
+"""테스트용 가짜 메일 서버와 메일 원문 생성기.
+
+실제 메일 서버에 접속하지 않기 위해 ImapGateway 자리에 FakeGateway를 넣는다.
+메일은 바이트 원문을 직접 만들어 쓴다. 파서가 실제 원문을 그대로 읽게 하기 위해서다.
+"""
+
+from __future__ import annotations
+
+import base64
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+
+from multi_imap_mcp.config import Account
+from multi_imap_mcp.imap_client import (
+    FetchedMail,
+    FolderEntry,
+    ImapError,
+    ImapGateway,
+    SearchQuery,
+)
+from multi_imap_mcp.mail_parser import MessageParser
+
+T0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)  # 첫 메일의 수신 시각
+
+# 1x1 PNG
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
+
+
+def b64(data: bytes) -> str:
+    return base64.encodebytes(data).decode()
+
+
+def plain_mail(
+    subject: str = "안녕하세요",
+    body: str = "본문입니다.",
+    sender_name: str = "홍길동",
+    sender_address: str = "hong@example.com",
+    charset: str = "utf-8",
+) -> bytes:
+    """일반 텍스트 메일. 제목·보낸이 이름은 RFC 2047 B 인코딩, 본문은 base64."""
+    enc_subject = base64.b64encode(subject.encode(charset)).decode()
+    enc_name = base64.b64encode(sender_name.encode(charset)).decode()
+    return (
+        f"From: =?{charset}?B?{enc_name}?= <{sender_address}>\r\n"
+        "To: Reader <reader@example.org>\r\n"
+        f"Subject: =?{charset}?B?{enc_subject}?=\r\n"
+        "Message-ID: <m1@example.com>\r\n"
+        "MIME-Version: 1.0\r\n"
+        f'Content-Type: text/plain; charset="{charset}"\r\n'
+        "Content-Transfer-Encoding: base64\r\n\r\n" + b64(body.encode(charset))
+    ).encode("ascii")
+
+
+def html_only_mail() -> bytes:
+    html = (
+        "<html><head><title>T</title><style>p{color:red}</style></head><body>"
+        "<script>alert(1)</script>"
+        "<p>첫&nbsp;문단</p><p>둘째   문단</p><br><br><br>"
+        '<a href="https://example.com/x">자세히</a>'
+        '<img src="https://tracker.example.com/open.gif" alt="로고">'
+        "</body></html>"
+    )
+    return (
+        "From: shop@example.com\r\nTo: reader@example.org\r\nSubject: html\r\n"
+        "MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\n" + b64(html.encode())
+    ).encode("ascii")
+
+
+def image_only_mail() -> bytes:
+    return (
+        "From: ad@example.com\r\nTo: reader@example.org\r\nSubject: image\r\n"
+        "MIME-Version: 1.0\r\n"
+        'Content-Type: multipart/related; boundary="B"\r\n\r\n'
+        "--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+        '<html><body><img src="cid:img1"></body></html>\r\n'
+        "--B\r\nContent-Type: image/png\r\nContent-ID: <img1>\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\n" + b64(PNG) + "--B\r\n"
+        "Content-Type: application/pdf\r\n"
+        'Content-Disposition: attachment; filename="=?utf-8?B?'
+        + base64.b64encode("명세서.pdf".encode()).decode()
+        + '?="\r\nContent-Transfer-Encoding: base64\r\n\r\n'
+        + b64(b"%PDF-1.4")
+        + "--B--\r\n"
+    ).encode("ascii")
+
+
+@dataclass
+class FakeMail:
+    raw: bytes
+    received: datetime
+    seen: bool = False
+    flagged: bool = False
+
+
+@dataclass
+class FakeFolder:
+    uidvalidity: int = 100
+    mails: dict[int, FakeMail] = field(default_factory=dict)
+    role: str | None = None
+
+
+class FakeSession:
+    """MailboxSession과 같은 메서드를 가진 가짜. 메일함을 바꾸는 메서드는 없다."""
+
+    def __init__(self, folders: dict[str, FakeFolder], log: list) -> None:
+        self._folders = folders
+        self._selected: FakeFolder | None = None
+        self._log = log
+
+    def list_folders(self) -> list[FolderEntry]:
+        # 실제 세션처럼 INBOX에는 inbox 역할을 붙인다.
+        return [
+            FolderEntry(name, f.role or ("inbox" if name == "INBOX" else None), True)
+            for name, f in self._folders.items()
+        ]
+
+    def select(self, folder: str) -> int:
+        key = "INBOX" if folder.upper() == "INBOX" else folder
+        if key not in self._folders:
+            raise ImapError(ImapError.FOLDER_MISSING)
+        self._selected = self._folders[key]
+        self._log.append(("select", key))
+        return self._selected.uidvalidity
+
+    def search(self, query: SearchQuery) -> list[int]:
+        # 실제 서버처럼 날짜 단위로만 거른다. 시각과 글자는 서비스가 다시 거른다.
+        assert self._selected is not None
+        out = []
+        for uid, mail in self._selected.mails.items():
+            day = mail.received.date()
+            if query.since and day < query.since:
+                continue
+            if query.before and day >= query.before:
+                continue
+            if query.unseen and mail.seen:
+                continue
+            out.append(uid)
+        return out
+
+    def fetch_summaries(self, uids: list[int]) -> list[FetchedMail]:
+        self._log.append(("fetch_summaries", len(uids)))
+        return [self._fetched(uid, header_only=True) for uid in uids if self._has(uid)]
+
+    def fetch_full(self, uids: list[int]) -> list[FetchedMail]:
+        self._log.append(("fetch_full", len(uids)))
+        return [self._fetched(uid, header_only=False) for uid in uids if self._has(uid)]
+
+    def _has(self, uid: int) -> bool:
+        assert self._selected is not None
+        return uid in self._selected.mails
+
+    def _fetched(self, uid: int, header_only: bool) -> FetchedMail:
+        assert self._selected is not None
+        mail = self._selected.mails[uid]
+        data = mail.raw.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n" if header_only else mail.raw
+        return FetchedMail(
+            uid=uid,
+            data=data,
+            received=mail.received,
+            seen=mail.seen,
+            flagged=mail.flagged,
+            size=len(mail.raw),
+            has_attachments=bool(MessageParser().parse_body(mail.raw).attachments),
+        )
+
+
+class FakeGateway(ImapGateway):
+    """계정 별칭 → 폴더 묶음을 들고 있는 가짜 게이트웨이.
+
+    failures에 넣은 계정은 접속 단계에서 그 코드로 실패한다.
+    connections는 계정마다 접속을 몇 번 열었는지 센다(호출당 1회 규칙 확인용).
+    """
+
+    def __init__(
+        self,
+        mailboxes: dict[str, dict[str, FakeFolder]] | None = None,
+        failures: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(timeout=1)
+        self.mailboxes = mailboxes or {}
+        self._failures = failures or {}
+        self.connections: Counter[str] = Counter()
+        self.log: list = []
+
+    @contextmanager
+    def open_session(self, account: Account) -> Iterator[FakeSession]:
+        self.connections[account.name] += 1
+        if account.name in self._failures:
+            raise ImapError(self._failures[account.name])
+        yield FakeSession(self.mailboxes.get(account.name, {}), self.log)
+
+
+def mailbox(*raws: bytes, start_uid: int = 1, **kwargs) -> FakeFolder:
+    """원문들을 1시간 간격으로 받은 폴더 하나를 만든다."""
+    mails = {
+        start_uid + i: FakeMail(raw=raw, received=T0 + timedelta(hours=i))
+        for i, raw in enumerate(raws)
+    }
+    return FakeFolder(mails=mails, **kwargs)
