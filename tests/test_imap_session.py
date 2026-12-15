@@ -166,3 +166,10 @@ def test_empty_query_searches_all():
 )
 def test_has_attachments_from_bodystructure(structure, expected):
     assert _has_attachments(structure) is expected
+
+
+def test_fetch_dates_asks_only_for_internaldate():
+    client = RecordingClient()
+    dates = MailboxSession(client).fetch_dates([1, 2])
+    assert dates == {1: RECEIVED, 2: RECEIVED}
+    assert client.calls[-1] == ("fetch", [1, 2], ["INTERNALDATE"])

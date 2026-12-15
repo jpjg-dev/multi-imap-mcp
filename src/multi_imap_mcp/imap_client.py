@@ -158,6 +158,16 @@ class MailboxSession:
                         charset = "UTF-8"
         return list(self._client.search(criteria or ["ALL"], charset=charset))
 
+    def fetch_dates(self, uids: list[int]) -> dict[int, datetime]:
+        """수신 시각만 가져온다. 헤더보다 훨씬 가벼워 검색 결과 전체에 써도 부담이 적다."""
+        result: dict[int, datetime] = {}
+        for start in range(0, len(uids), _FETCH_BATCH):
+            batch = uids[start : start + _FETCH_BATCH]
+            for uid, data in self._client.fetch(batch, ["INTERNALDATE"]).items():
+                if b"INTERNALDATE" in data:
+                    result[int(uid)] = self._aware(data[b"INTERNALDATE"])
+        return result
+
     def fetch_summaries(self, uids: list[int]) -> list[FetchedMail]:
         """목록용 정보(헤더, 수신 시각, 표시, 크기)를 가져온다."""
         return self._fetch(uids, _SUMMARY_ITEMS, b"BODY[HEADER]")

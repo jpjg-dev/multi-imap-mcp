@@ -143,6 +143,10 @@ class FakeSession:
             out.append(uid)
         return out
 
+    def fetch_dates(self, uids: list[int]) -> dict:
+        assert self._selected is not None
+        return {u: self._selected.mails[u].received for u in uids if self._has(u)}
+
     def fetch_summaries(self, uids: list[int]) -> list[FetchedMail]:
         self._log.append(("fetch_summaries", len(uids)))
         return [self._fetched(uid, header_only=True) for uid in uids if self._has(uid)]

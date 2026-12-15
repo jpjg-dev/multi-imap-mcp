@@ -129,10 +129,22 @@ class _Filter:
             unseen=unseen,
         )
 
-    def matches(self, mail: FetchedMail, header: HeaderInfo) -> bool:
-        if self.since and mail.received < self.since:
+    @property
+    def has_time(self) -> bool:
+        return self.since is not None or self.before is not None
+
+    @property
+    def has_text(self) -> bool:
+        return bool(self.from_text or self.subject_text)
+
+    def in_time(self, received: datetime) -> bool:
+        """수신 시각이 since 이상, before 미만인지."""
+        if self.since and received < self.since:
             return False
-        if self.before and mail.received >= self.before:
+        return not (self.before and received >= self.before)
+
+    def matches(self, mail: FetchedMail, header: HeaderInfo) -> bool:
+        if not self.in_time(mail.received):
             return False
         if self.subject_text and self.subject_text.casefold() not in header.subject.casefold():
             return False
@@ -276,6 +288,12 @@ class MailService:
                 raise RequestError(RequestError.INVALID_CURSOR)
             uids = sorted(set(session.search(job.filter.server_query(job.unread_only))))
             uids.reverse()  # UID가 클수록 나중에 받은 메일이다
+            if job.filter.has_time:
+                # 서버 검색은 날짜 단위로 넓게 찾았으므로, 수신 시각으로 정확히 잘라
+                # total이 시각 조건까지 맞는 값이 되게 한다.
+                received = session.fetch_dates(uids)
+                uids = [u for u in uids if u in received and job.filter.in_time(received[u])]
+            total = len(uids)
             if position:
                 uids = [u for u in uids if u < position.before_uid]
 
@@ -293,7 +311,14 @@ class MailService:
             for mail, header in picked
         ]
         return AccountMessages(
-            account=target.name, folder=folder, messages=messages, next_cursor=next_cursor
+            account=target.name,
+            folder=folder,
+            messages=messages,
+            next_cursor=next_cursor,
+            total=total,
+            total_pages=-(-total // job.limit),  # 올림 나눗셈
+            remaining=len(uids) - examined,
+            total_is_estimate=job.filter.has_text,
         )
 
     def _scan(

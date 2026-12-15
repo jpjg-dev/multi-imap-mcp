@@ -188,6 +188,28 @@ def test_search_pagination_with_cursor(h):
     assert page3["next_cursor"] is None
 
 
+def test_total_pages_and_remaining_stay_consistent_across_pages(h):
+    page1 = h.ok("search_messages", account="kakao", limit=2)["results"][0]
+    assert (page1["total"], page1["total_pages"], page1["remaining"]) == (5, 3, 3)
+    assert page1["total_is_estimate"] is False
+    page2 = h.ok("search_messages", account="kakao", limit=2, cursor=page1["next_cursor"])
+    page2 = page2["results"][0]
+    # 커서로 이어 받아도 전체 규모는 그대로이고, 남은 수만 준다.
+    assert (page2["total"], page2["total_pages"], page2["remaining"]) == (5, 3, 1)
+    page3 = h.ok("search_messages", account="kakao", limit=2, cursor=page2["next_cursor"])
+    assert page3["results"][0]["remaining"] == 0
+
+
+def test_total_respects_exact_time_and_marks_text_conditions_as_estimate(h):
+    # 서버 검색은 날짜 단위지만 total은 시각까지 맞는 값이다.
+    since = (T0 + timedelta(minutes=30)).isoformat()
+    result = h.ok("search_messages", account="kakao", since=since)["results"][0]
+    assert result["total"] == 4 and result["total_is_estimate"] is False
+    # 글자 조건은 헤더를 다 받아 봐야 정확히 셀 수 있으므로 근삿값으로 표시한다.
+    result = h.ok("search_messages", account="kakao", subject_contains="견적")["results"][0]
+    assert result["total_is_estimate"] is True and result["total"] >= 1
+
+
 def test_cursor_misuse(h):
     cursor = h.ok("search_messages", account="kakao", limit=1)["results"][0]["next_cursor"]
     assert "invalid_argument" in h.error("search_messages", cursor=cursor)
@@ -219,6 +241,10 @@ def test_search_one_account_failure_keeps_others():
         "folder": "INBOX",
         "messages": [],
         "next_cursor": None,
+        "total": None,
+        "total_pages": None,
+        "remaining": None,
+        "total_is_estimate": False,
         "error": "auth_failed",
     }
 
