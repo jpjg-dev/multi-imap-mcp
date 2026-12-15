@@ -1,0 +1,190 @@
+"""서버 전체를 HTTP 요청으로 검증하는 테스트.
+
+실제 메일 서버에는 접속하지 않는다. ImapGateway 자리에 가짜 객체를 넣는다.
+"""
+
+import socket
+import ssl
+
+import pytest
+from imapclient.exceptions import IMAPClientError, LoginError
+from pydantic import SecretStr, ValidationError
+from starlette.testclient import TestClient
+
+from multi_imap_mcp.config import Account, AccountRegistry, ConfigError, ServerSettings
+from multi_imap_mcp.imap_client import ImapError, ImapGateway
+from multi_imap_mcp.server import McpApplication
+from multi_imap_mcp.service import AccountService
+
+TOKEN = "t" * 32
+
+# 1번과 3번만 있는 환경변수. 번호가 비어 있어도 읽히는지 보려고 일부러 2번을 뺐다.
+ENV = {
+    "IMAP_1_NAME": "kakao",
+    "IMAP_1_HOST": "imap.kakao.com",
+    "IMAP_1_USER": "me@kakao.com",
+    "IMAP_1_PASS": "app-pass-1",
+    "IMAP_3_HOST": "imap.naver.com",
+    "IMAP_3_USER": "me@naver.com",
+    "IMAP_3_PASS": "app-pass-3",
+}
+
+# MCP 클라이언트가 보내는 요청 본문
+INIT = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "test", "version": "0"},
+    },
+}
+CALL_LIST_ACCOUNTS = {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {"name": "list_accounts", "arguments": {}},
+}
+MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+class FakeGateway(ImapGateway):
+    """네트워크 없이 동작하는 게이트웨이. 지정한 계정만 지정한 코드로 실패한다."""
+
+    def __init__(self, failures: dict[str, str] | None = None) -> None:
+        super().__init__(timeout=1)
+        self._failures = failures or {}
+
+    def check_login(self, account: Account) -> None:
+        if account.name in self._failures:
+            raise ImapError(self._failures[account.name])
+
+
+def make_client(gateway: ImapGateway) -> TestClient:
+    """가짜 게이트웨이를 끼운 서버에 붙는 테스트 클라이언트를 만든다."""
+    settings = ServerSettings(_env_file=None, mcp_api_key=SecretStr(TOKEN))
+    service = AccountService(AccountRegistry.from_env(ENV), gateway)
+    return TestClient(McpApplication(settings, service).asgi_app())
+
+
+@pytest.fixture
+def client():
+    # with 문으로 열어야 서버의 시작·종료 처리가 실행된다.
+    with make_client(FakeGateway()) as c:
+        yield c
+
+
+# --- 설정 ---
+
+
+def test_accounts_load_in_number_order_with_gaps():
+    registry = AccountRegistry.from_env(ENV)
+    assert [a.name for a in registry] == ["kakao", "account_3"]
+    assert registry.get("kakao").port == 993
+    assert registry.get("없는계정") is None
+
+
+def test_password_is_not_in_repr():
+    assert "app-pass-1" not in repr(AccountRegistry.from_env(ENV).get("kakao"))
+
+
+def test_url_as_host_is_rejected_without_leaking_values():
+    with pytest.raises(ConfigError) as exc:
+        AccountRegistry.from_env(ENV | {"IMAP_1_HOST": "https://kakao.com"})
+    assert "app-pass-1" not in str(exc.value)
+
+
+def test_missing_password_is_rejected():
+    env = {k: v for k, v in ENV.items() if k != "IMAP_1_PASS"}
+    with pytest.raises(ConfigError, match="IMAP_1_PASS"):
+        AccountRegistry.from_env(env)
+
+
+def test_non_numeric_port_is_rejected():
+    with pytest.raises(ConfigError, match="IMAP_1_PORT"):
+        AccountRegistry.from_env(ENV | {"IMAP_1_PORT": "abc"})
+
+
+def test_duplicate_account_name_is_rejected():
+    with pytest.raises(ConfigError, match="중복"):
+        AccountRegistry.from_env(ENV | {"IMAP_3_NAME": "kakao"})
+
+
+def test_short_api_key_is_rejected():
+    with pytest.raises(ValidationError):
+        ServerSettings(_env_file=None, mcp_api_key=SecretStr("short"))
+
+
+# --- 인증 ---
+
+
+def test_health_is_public(client):
+    assert client.get("/health").json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("auth", [None, "Bearer wrong", TOKEN, f"bearer {TOKEN}x"])
+def test_mcp_rejects_bad_token(client, auth):
+    headers = MCP_HEADERS | ({"Authorization": auth} if auth else {})
+    res = client.post("/mcp", json=INIT, headers=headers)
+    assert res.status_code == 401
+    assert res.headers["www-authenticate"] == "Bearer"
+
+
+def test_mcp_initialize_with_token(client):
+    res = client.post("/mcp", json=INIT, headers=MCP_HEADERS | AUTH)
+    assert res.status_code == 200
+    assert res.json()["result"]["serverInfo"]["name"] == "multi-imap-mcp"
+
+
+# --- 도구 ---
+
+
+def test_list_accounts_reports_partial_failure():
+    with make_client(FakeGateway({"account_3": ImapError.AUTH_FAILED})) as client:
+        res = client.post("/mcp", json=CALL_LIST_ACCOUNTS, headers=MCP_HEADERS | AUTH)
+    assert res.status_code == 200
+    assert res.json()["result"]["structuredContent"] == {
+        "accounts": [
+            {"name": "kakao", "ok": True, "error": None},
+            {"name": "account_3", "ok": False, "error": "auth_failed"},
+        ]
+    }
+    # 응답 어디에도 비밀번호나 메일 주소가 섞여 나오면 안 된다.
+    assert "app-pass" not in res.text and "me@" not in res.text
+
+
+# --- IMAP 오류 분류 ---
+
+
+@pytest.mark.parametrize(
+    ("raised", "code"),
+    [
+        (LoginError("서버 응답 원문"), ImapError.AUTH_FAILED),
+        (ssl.SSLError("인증서 오류"), ImapError.TLS_FAILED),
+        (TimeoutError(), ImapError.TIMEOUT),
+        (socket.gaierror("주소를 찾을 수 없음"), ImapError.CONNECTION_FAILED),
+        (IMAPClientError("프로토콜 오류"), ImapError.CONNECTION_FAILED),
+    ],
+)
+def test_gateway_translates_errors_without_leaking_details(monkeypatch, raised, code):
+    def boom(self, account):
+        raise raised
+
+    monkeypatch.setattr(ImapGateway, "_connect", boom)
+    account = AccountRegistry.from_env(ENV).get("kakao")
+    with pytest.raises(ImapError) as exc:
+        ImapGateway(timeout=1).check_login(account)
+    assert exc.value.code == code
+    # 원래 예외의 메시지가 따라오지 않아야 한다.
+    assert str(exc.value) == code and exc.value.__cause__ is None
+
+
+def test_gateway_does_not_hide_unknown_errors(monkeypatch):
+    def boom(self, account):
+        raise RuntimeError("버그")
+
+    monkeypatch.setattr(ImapGateway, "_connect", boom)
+    with pytest.raises(RuntimeError):
+        ImapGateway(timeout=1).check_login(AccountRegistry.from_env(ENV).get("kakao"))

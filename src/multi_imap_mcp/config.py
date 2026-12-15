@@ -1,0 +1,153 @@
+"""환경변수에서 서버 설정과 IMAP 계정 목록을 읽는다.
+
+이 모듈의 객체는 "값을 읽고 검증하는 것"까지만 책임진다.
+실제 접속은 imap_client 모듈이 맡는다.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Iterator, Mapping
+
+from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# IMAP_1_HOST, IMAP_2_HOST … 에서 계정 번호를 뽑아내는 패턴
+_ACCOUNT_KEY = re.compile(r"^IMAP_(\d+)_HOST$")
+# 계정 별칭에 허용하는 문자. 도구 인자로 쓰이므로 단순하게 제한한다.
+_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+# 접근 토큰의 최소 길이. 짧은 토큰은 추측당하기 쉽다.
+_MIN_API_KEY_LENGTH = 24
+
+
+class ConfigError(ValueError):
+    """설정이 잘못됐을 때 던진다.
+
+    메시지는 로그와 화면에 그대로 찍히므로 비밀 값(비밀번호, 토큰)을 넣지 않는다.
+    """
+
+
+class Account(BaseModel):
+    """IMAP 계정 하나의 접속 정보.
+
+    만든 뒤에는 바꿀 수 없다(frozen). 비밀번호는 SecretStr로 감싸
+    repr이나 로그에 실수로 찍히지 않게 한다.
+    """
+
+    model_config = {"frozen": True}
+
+    name: str  # 도구에서 계정을 가리킬 때 쓰는 별칭 (예: kakao)
+    host: str  # IMAP 서버 주소 (예: imap.kakao.com)
+    port: int = 993  # IMAP over SSL 기본 포트
+    user: str  # 로그인 아이디(보통 메일 주소)
+    password: SecretStr  # 앱 비밀번호
+
+    @field_validator("name")
+    @classmethod
+    def _valid_name(cls, v: str) -> str:
+        if not _NAME.match(v):
+            raise ValueError("계정 이름은 영문·숫자·_·- 1~32자여야 합니다")
+        return v
+
+    @field_validator("host")
+    @classmethod
+    def _bare_host(cls, v: str) -> str:
+        # "https://kakao.com"처럼 URL을 넣는 실수를 시작 단계에서 잡는다.
+        if "://" in v or "/" in v:
+            raise ValueError("호스트에는 주소만 적습니다 (예: imap.kakao.com)")
+        return v
+
+
+class AccountRegistry:
+    """등록된 계정들의 모음.
+
+    계정을 이름으로 찾고 등록 순서대로 순회하는 일만 한다.
+    한 번 만들어지면 내용이 바뀌지 않는다.
+    """
+
+    def __init__(self, accounts: list[Account]) -> None:
+        self._accounts: dict[str, Account] = {}
+        for account in accounts:
+            if account.name in self._accounts:
+                raise ConfigError(f"계정 이름이 중복됩니다: {account.name}")
+            self._accounts[account.name] = account
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> AccountRegistry:
+        """IMAP_<N>_* 환경변수 묶음을 번호 순서로 읽어 레지스트리를 만든다.
+
+        번호가 연속일 필요는 없다. 1번과 3번만 있어도 둘 다 읽는다.
+        env를 넘기지 않으면 실제 환경변수를 쓴다(테스트에서는 dict를 넘긴다).
+        """
+        env = os.environ if env is None else env
+        numbers = sorted(int(m.group(1)) for key in env if (m := _ACCOUNT_KEY.match(key)))
+        return cls([cls._read_account(env, n) for n in numbers])
+
+    @staticmethod
+    def _read_account(env: Mapping[str, str], number: int) -> Account:
+        """번호 하나에 해당하는 환경변수들로 Account를 만든다."""
+        prefix = f"IMAP_{number}_"
+        for required in ("USER", "PASS"):
+            if not env.get(prefix + required):
+                raise ConfigError(f"{prefix}{required} 가 없습니다")
+        try:
+            return Account(
+                name=env.get(prefix + "NAME") or f"account_{number}",
+                host=env[prefix + "HOST"].strip(),
+                port=int(env.get(prefix + "PORT") or 993),
+                user=env[prefix + "USER"].strip(),
+                password=SecretStr(env[prefix + "PASS"]),
+            )
+        except ValidationError as exc:
+            # pydantic 오류 원문에는 입력값이 들어 있으므로 사유만 꺼내 쓴다.
+            raise ConfigError(f"{prefix}* 설정 오류: {exc.errors()[0]['msg']}") from None
+        except ValueError:
+            # 포트가 숫자가 아닌 경우
+            raise ConfigError(f"{prefix}PORT 는 숫자여야 합니다") from None
+
+    def get(self, name: str) -> Account | None:
+        """이름으로 계정을 찾는다. 없으면 None."""
+        return self._accounts.get(name)
+
+    def __iter__(self) -> Iterator[Account]:
+        """등록 순서(번호 순서)대로 계정을 돌려준다."""
+        return iter(self._accounts.values())
+
+    def __len__(self) -> int:
+        return len(self._accounts)
+
+
+class ServerSettings(BaseSettings):
+    """서버 자체의 설정. 환경변수와 .env 파일에서 읽는다.
+
+    필드 이름을 대문자로 바꾼 것이 환경변수 이름이다 (mcp_api_key → MCP_API_KEY).
+    """
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    mcp_api_key: SecretStr  # 클라이언트가 Authorization 헤더로 보내야 하는 토큰
+    mcp_path: str = "/mcp"  # MCP 엔드포인트 경로
+    mcp_allowed_hosts: str = ""  # 허용할 Host 헤더 목록(쉼표 구분). 비우면 제한 없음
+    port: int = 8000  # 서버가 열 포트. Render는 PORT를 직접 넣어 준다
+    imap_timeout_seconds: float = Field(default=20, gt=0)  # IMAP 접속·응답 대기 한도
+
+    @field_validator("mcp_api_key")
+    @classmethod
+    def _long_enough(cls, v: SecretStr) -> SecretStr:
+        if len(v.get_secret_value()) < _MIN_API_KEY_LENGTH:
+            raise ValueError(f"MCP_API_KEY는 {_MIN_API_KEY_LENGTH}자 이상이어야 합니다")
+        return v
+
+    @field_validator("mcp_path")
+    @classmethod
+    def _path(cls, v: str) -> str:
+        # /health는 인증 없이 여는 경로라 MCP 경로와 겹치면 안 된다.
+        if not v.startswith("/") or v == "/health":
+            raise ValueError("MCP_PATH는 /로 시작해야 하고 /health일 수 없습니다")
+        return v
+
+    @property
+    def allowed_hosts(self) -> list[str]:
+        """쉼표로 구분된 문자열을 목록으로 바꾼다."""
+        return [h.strip() for h in self.mcp_allowed_hosts.split(",") if h.strip()]

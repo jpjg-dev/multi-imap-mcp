@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: multi-imap-mcp
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: MCP_API_KEY
+        generateValue: true
+      - key: IMAP_1_NAME
+        sync: false
+      - key: IMAP_1_HOST
+        sync: false
+      - key: IMAP_1_USER
+        sync: false
+      - key: IMAP_1_PASS
+        sync: false
