@@ -31,5 +31,9 @@ build/
 .coverage
 htmlcov/
 
+# Node
+node_modules/
+npm-debug.log*
+
 # 로그
 *.log
