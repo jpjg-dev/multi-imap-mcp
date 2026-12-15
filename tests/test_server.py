@@ -135,7 +135,9 @@ def test_mcp_rejects_bad_token(client, auth):
 def test_mcp_initialize_with_token(client):
     res = client.post("/mcp", json=INIT, headers=MCP_HEADERS | AUTH)
     assert res.status_code == 200
-    assert res.json()["result"]["serverInfo"]["name"] == "multi-imap-mcp"
+    info = res.json()["result"]["serverInfo"]
+    assert info["name"] == "multi-imap-mcp" and info["title"] == "Multi IMAP Mail"
+    assert info["version"]
 
 
 # --- 도구 ---
