@@ -92,7 +92,7 @@ Docker 없이는 `uv sync && uv run multi-imap-mcp`. 클라우드 배포는 [ren
 - 쓰기 기능(`move`·`trash`)은 필요한 계정에만 켜세요(`IMAP_<N>_ALLOW`).
 - 토큰이 새면 `MCP_API_KEY`를 바꾸고, 앱 비밀번호가 새면 메일 서비스에서 그 앱 비밀번호만 폐기하세요.
 
-보안 문제는 [SECURITY.md](SECURITY.md)로 비공개로 알려 주세요.
+보안 문제는 [SECURITY.md](docs/SECURITY.md)로 비공개로 알려 주세요.
 
 ## 알아 둘 점
 
@@ -102,4 +102,4 @@ Docker 없이는 `uv sync && uv run multi-imap-mcp`. 클라우드 배포는 [ren
 
 ## 기여·라이선스
 
-기여는 [CONTRIBUTING.md](CONTRIBUTING.md), 라이선스는 [MIT](LICENSE)입니다.
+기여는 [CONTRIBUTING.md](docs/CONTRIBUTING.md), 라이선스는 [MIT](LICENSE)입니다.
