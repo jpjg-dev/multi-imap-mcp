@@ -3,6 +3,7 @@
 실제 메일 서버에는 접속하지 않는다. ImapGateway 자리에 가짜 객체를 넣는다.
 """
 
+import os
 import socket
 import ssl
 
@@ -190,3 +191,33 @@ def test_gateway_does_not_hide_unknown_errors(monkeypatch):
     monkeypatch.setattr(ImapGateway, "_connect", boom)
     with pytest.raises(RuntimeError):
         ImapGateway(timeout=1).check_login(AccountRegistry.from_env(ENV).get("kakao"))
+
+
+def test_accounts_are_read_from_env_file_and_real_env_wins(monkeypatch, tmp_path):
+    # 로컬에서 .env만 두고 띄워도 계정이 잡혀야 한다(이슈 #2).
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "IMAP_1_NAME=kakao\n"
+        "IMAP_1_HOST=imap.kakao.com\n"
+        "IMAP_1_USER=file@kakao.com\n"
+        "IMAP_1_PASS=file-pass\n"
+        "IMAP_1_FOLDERS=INBOX,공고메일\n",
+        encoding="utf-8",
+    )
+    for key in list(os.environ):
+        if key.startswith("IMAP_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("IMAP_1_USER", "real@kakao.com")  # 실제 환경변수가 우선
+    account = AccountRegistry.from_env().get("kakao")
+    assert account is not None
+    assert account.user == "real@kakao.com"
+    assert account.password.get_secret_value() == "file-pass"
+    assert account.folders == "INBOX,공고메일"
+
+
+def test_missing_env_file_is_fine(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    for key in list(os.environ):
+        if key.startswith("IMAP_"):
+            monkeypatch.delenv(key)
+    assert len(AccountRegistry.from_env()) == 0

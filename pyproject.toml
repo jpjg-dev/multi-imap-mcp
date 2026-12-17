@@ -12,6 +12,8 @@ dependencies = [
     "beautifulsoup4>=4.15",
     "pydantic-settings>=2.16",
     "uvicorn>=0.57",
+    # pydantic-settings가 이미 쓰는 라이브러리. 계정 설정(IMAP_*)도 .env에서 읽으려고 직접 쓴다
+    "python-dotenv>=1.0",
 ]
 
 [project.scripts]

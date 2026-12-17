@@ -10,6 +10,7 @@ import os
 import re
 from collections.abc import Iterator, Mapping
 
+from dotenv import dotenv_values
 from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -79,15 +80,27 @@ class AccountRegistry:
             self._accounts[account.name] = account
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> AccountRegistry:
+    def from_env(
+        cls, env: Mapping[str, str] | None = None, env_file: str | None = ".env"
+    ) -> AccountRegistry:
         """IMAP_<N>_* 환경변수 묶음을 번호 순서로 읽어 레지스트리를 만든다.
 
         번호가 연속일 필요는 없다. 1번과 3번만 있어도 둘 다 읽는다.
-        env를 넘기지 않으면 실제 환경변수를 쓴다(테스트에서는 dict를 넘긴다).
+        env를 넘기지 않으면 env_file(.env)과 실제 환경변수를 합쳐 쓴다. 서버 설정
+        (ServerSettings)과 같은 규칙으로, 실제 환경변수가 .env보다 우선한다.
+        테스트에서는 env에 dict를 넘긴다.
         """
-        env = os.environ if env is None else env
+        if env is None:
+            env = {**cls._read_env_file(env_file), **os.environ}
         numbers = sorted(int(m.group(1)) for key in env if (m := _ACCOUNT_KEY.match(key)))
         return cls([cls._read_account(env, n) for n in numbers])
+
+    @staticmethod
+    def _read_env_file(path: str | None) -> dict[str, str]:
+        """.env 파일의 값. 파일이 없으면 빈 dict. 값이 없는 줄(KEY만 있는 줄)은 버린다."""
+        if not path or not os.path.isfile(path):
+            return {}
+        return {k: v for k, v in dotenv_values(path, encoding="utf-8").items() if v is not None}
 
     @staticmethod
     def _read_account(env: Mapping[str, str], number: int) -> Account:

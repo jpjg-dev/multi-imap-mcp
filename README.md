@@ -96,7 +96,7 @@ uv sync
 uv run multi-imap-mcp
 ```
 
-> 로컬 실행 시 `IMAP_*` 값은 `.env`가 아니라 실제 환경변수에서 읽습니다([#2](https://github.com/jpjg-dev/multi-imap-mcp/issues/2)). Docker Compose는 `env_file`로 넣어 주므로 영향이 없습니다.
+> 설정은 작업 폴더의 `.env`와 실제 환경변수에서 읽습니다. 둘 다 있으면 실제 환경변수가 우선합니다.
 
 ### Render
 
