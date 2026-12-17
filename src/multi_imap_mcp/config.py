@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterator, Mapping
+from typing import Literal
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator
@@ -153,6 +154,8 @@ class ServerSettings(BaseSettings):
     port: int = 8000  # 서버가 열 포트. Render는 PORT를 직접 넣어 준다
     imap_timeout_seconds: float = Field(default=20, gt=0)  # IMAP 접속·응답 대기 한도
     mcp_allow: str = ""  # 모든 계정에 적용할 기능 목록. 비우면 read. 검증은 policy 모듈이 한다
+    # 로그 수준. INFO면 도구 호출이 모두 보이고, WARNING이면 실패만 보인다
+    mcp_log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
     @field_validator("mcp_api_key")
     @classmethod
@@ -160,6 +163,12 @@ class ServerSettings(BaseSettings):
         if len(v.get_secret_value()) < _MIN_API_KEY_LENGTH:
             raise ValueError(f"MCP_API_KEY는 {_MIN_API_KEY_LENGTH}자 이상이어야 합니다")
         return v
+
+    @field_validator("mcp_log_level", mode="before")
+    @classmethod
+    def _upper(cls, v: object) -> object:
+        # info처럼 소문자로 적어도 받아 준다.
+        return v.strip().upper() if isinstance(v, str) else v
 
     @field_validator("mcp_path")
     @classmethod

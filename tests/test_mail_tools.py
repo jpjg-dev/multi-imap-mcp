@@ -431,3 +431,62 @@ def test_logs_and_errors_do_not_leak_credentials(caplog):
     logged = caplog.text + "".join(harness.texts)
     for secret in SECRETS:
         assert secret not in logged
+
+
+# --- 도구 호출 기록 ---------------------------------------------------------------
+
+
+def tool_records(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == "multi_imap_mcp.tools"]
+
+
+def test_tool_call_is_logged_once_without_arguments(h, caplog):
+    caplog.set_level(logging.INFO, logger="multi_imap_mcp.tools")
+    h.rpc("tools/list", {})
+    h.ok("search_messages", account="kakao", subject_contains="견적", include_preview=True)
+
+    records = tool_records(caplog)
+    assert len(records) == 1  # tools/list 같은 접속 과정은 남기지 않는다
+    record = records[0]
+    assert record.levelno == logging.INFO
+    message = record.getMessage()
+    assert message.startswith("tool=search_messages status=ok ms=")
+    # 인자(계정·검색어)와 응답 내용은 남기지 않는다.
+    for leaked in ("kakao", "견적", "첫 메일", *SECRETS):
+        assert leaked not in message
+
+
+def test_request_error_is_logged_as_warning_with_code(h, caplog):
+    caplog.set_level(logging.INFO, logger="multi_imap_mcp.tools")
+    h.error("list_folders", account="nobody")
+
+    (record,) = tool_records(caplog)
+    assert record.levelno == logging.WARNING
+    assert "tool=list_folders status=error code=unknown_account" in record.getMessage()
+    assert "nobody" not in record.getMessage()
+
+
+def test_unexpected_error_is_logged_as_error_without_detail(h, caplog, monkeypatch):
+    async def boom(self, account):
+        raise RuntimeError("server said owner1@kakao.com")
+
+    monkeypatch.setattr(MailService, "list_folders", boom)
+    caplog.set_level(logging.INFO, logger="multi_imap_mcp.tools")
+    h.error("list_folders", account="kakao")
+
+    (record,) = tool_records(caplog)
+    assert record.levelno == logging.ERROR
+    message = record.getMessage()
+    assert "tool=list_folders status=error code=unexpected type=RuntimeError" in message
+    assert "owner1@kakao.com" not in message
+
+
+def test_write_tools_are_logged(caplog):
+    harness = Harness(FakeGateway(default_mailboxes()), allow="read,move,trash")
+    caplog.set_level(logging.INFO, logger="multi_imap_mcp.tools")
+    with harness.client:
+        mail_id = ids_by_subject(harness)["광고"]
+        harness.ok("trash_messages", ids=[mail_id])
+
+    tools = [r.getMessage().split()[0] for r in tool_records(caplog)]
+    assert tools == ["tool=search_messages", "tool=trash_messages"]

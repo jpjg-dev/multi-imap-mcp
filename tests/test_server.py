@@ -221,3 +221,45 @@ def test_missing_env_file_is_fine(monkeypatch, tmp_path):
         if key.startswith("IMAP_"):
             monkeypatch.delenv(key)
     assert len(AccountRegistry.from_env()) == 0
+
+
+def test_log_level_accepts_lowercase_and_rejects_unknown():
+    from pydantic import SecretStr, ValidationError
+
+    from multi_imap_mcp.config import ServerSettings
+
+    key = SecretStr("k" * 32)
+    assert (
+        ServerSettings(_env_file=None, mcp_api_key=key, mcp_log_level="warning").mcp_log_level
+        == "WARNING"
+    )
+    assert ServerSettings(_env_file=None, mcp_api_key=key).mcp_log_level == "INFO"
+    with pytest.raises(ValidationError):
+        ServerSettings(_env_file=None, mcp_api_key=key, mcp_log_level="loud")
+
+
+@pytest.mark.parametrize(
+    ("level", "tool_shown", "session_shown"),
+    [
+        ("INFO", True, False),
+        ("WARNING", False, False),
+    ],
+)
+def test_configure_logging_hides_session_noise(level, tool_shown, session_shown):
+    import logging
+
+    from multi_imap_mcp.__main__ import configure_logging
+
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    noisy = logging.getLogger("mcp.server.streamable_http")
+    saved_noisy = noisy.level
+    try:
+        configure_logging(level)
+        assert logging.getLogger("multi_imap_mcp.tools").isEnabledFor(logging.INFO) is tool_shown
+        assert noisy.isEnabledFor(logging.INFO) is session_shown
+        assert noisy.isEnabledFor(logging.WARNING)
+    finally:
+        root.handlers[:] = saved_handlers
+        root.setLevel(saved_level)
+        noisy.setLevel(saved_noisy)

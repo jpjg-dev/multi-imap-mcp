@@ -66,9 +66,17 @@ AI 에이전트 ──HTTPS──▶ multi-imap-mcp ──IMAP(SSL)──▶ 카
 | `MCP_ALLOW` | | 모든 계정에 허용할 기능(쉼표 구분). `read`(기본), `move`, `trash` |
 | `MCP_PATH` | | MCP 경로 (기본 `/mcp`) |
 | `MCP_ALLOWED_HOSTS` | | 허용할 Host 헤더 목록(쉼표 구분). 비우면 제한하지 않음 |
+| `MCP_LOG_LEVEL` | | 로그 수준. `INFO`(기본)는 도구 호출을 모두, `WARNING`은 실패만 남김 |
 | `PORT` | | 기본 `8000` |
 
 기능 조합 예시: 모든 계정은 읽기만 하고 카카오만 휴지통 정리를 허용하려면 `MCP_ALLOW=read`, `IMAP_1_ALLOW=read,trash`로 둡니다.
+
+로그에는 도구 호출마다 한 줄이 남습니다. 도구 이름·결과·걸린 시간만 적고, 검색어·메일 id·폴더·메일 내용 같은 인자와 응답은 남기지 않습니다.
+
+```text
+INFO     tool=search_messages status=ok ms=842
+WARNING  tool=get_messages status=error code=stale_id ms=310
+```
 
 계정을 추가하려면 `IMAP_2_*`처럼 번호를 늘리고 다시 시작합니다. 예시는 [.env.example](.env.example)에 있습니다.
 

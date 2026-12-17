@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 
 import uvicorn
@@ -9,6 +10,22 @@ from pydantic import ValidationError
 
 from .config import ConfigError
 from .server import McpApplication
+
+# 요청마다 세션을 닫는 방식이라 SDK가 요청마다 "Terminating session: None"을 남긴다.
+# 쓸모없는 줄이라 경고 이상만 보이게 한다.
+_NOISY_LOGGERS = ("mcp.server.streamable_http",)
+
+
+def configure_logging(level: str) -> None:
+    """로그 수준과 형식을 정한다. SDK가 먼저 잡아 둔 설정을 덮어쓴다."""
+    logging.basicConfig(
+        level=level,
+        format="%(levelname)-8s %(message)s",
+        stream=sys.stderr,
+        force=True,
+    )
+    for name in _NOISY_LOGGERS:
+        logging.getLogger(name).setLevel(max(logging.WARNING, logging.getLevelName(level)))
 
 
 def main() -> None:
@@ -26,11 +43,14 @@ def main() -> None:
         print(f"설정 오류: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
 
+    level = application.settings.mcp_log_level
+    configure_logging(level)
     uvicorn.run(
         application.asgi_app(),
         host="0.0.0.0",  # 컨테이너 밖에서 접근할 수 있도록 모든 인터페이스에서 받는다
         port=application.settings.port,
-        access_log=False,  # 요청 로그를 남기지 않는다
+        access_log=False,  # 요청 로그를 남기지 않는다(도구 호출은 따로 한 줄씩 남긴다)
+        log_level=level.lower(),
     )
 
 

@@ -7,6 +7,8 @@
 # 지연 평가(from __future__ import annotations)를 쓰지 않는다. 도구 인자 설명이 Limits 값을
 # 쓰는 지역 변수를 참조하는데, 지연 평가하면 SDK가 시그니처를 해석할 때 그 변수를 찾지 못한다.
 
+import logging
+import time
 from collections.abc import Awaitable
 from importlib.metadata import PackageNotFoundError, version
 from typing import Annotated
@@ -57,16 +59,39 @@ _WRITE_GUARD = (
 )
 
 
-async def _call[T](awaitable: Awaitable[T]) -> T:
-    """서비스의 오류 코드를 MCP 도구 오류로 바꾼다.
+# 도구 호출 기록. 도구 이름·결과·걸린 시간만 남긴다. 인자(검색어·id·폴더)와 응답 내용은
+# 메일 주소나 내용이 섞일 수 있어 남기지 않는다.
+_log = logging.getLogger("multi_imap_mcp.tools")
+
+
+async def _call[T](tool: str, awaitable: Awaitable[T]) -> T:
+    """도구 호출을 한 줄로 기록하고, 서비스의 오류 코드를 MCP 도구 오류로 바꾼다.
 
     도구 함수마다 같은 except 절을 두지 않으려고 한곳에 모았다. RequestError의 메시지에는
     코드와 고정 문구만 들어 있으므로 그대로 AI에게 보여도 된다.
+    성공은 INFO, 호출 쪽 잘못(RequestError)은 WARNING, 예상하지 못한 예외는 ERROR로 남긴다.
     """
+    started = time.perf_counter()
+
+    def elapsed() -> int:
+        return round((time.perf_counter() - started) * 1000)
+
     try:
-        return await awaitable
+        result = await awaitable
     except RequestError as exc:
+        _log.warning("tool=%s status=error code=%s ms=%d", tool, exc.code, elapsed())
         raise ToolError(str(exc)) from None
+    except Exception as exc:
+        # 예외 메시지에는 서버 응답이 섞일 수 있어 종류 이름만 남긴다.
+        _log.error(
+            "tool=%s status=error code=unexpected type=%s ms=%d",
+            tool,
+            type(exc).__name__,
+            elapsed(),
+        )
+        raise
+    _log.info("tool=%s status=ok ms=%d", tool, elapsed())
+    return result
 
 
 class McpApplication:
@@ -165,7 +190,7 @@ class McpApplication:
             annotations=_READ_ONLY,
         )
         async def list_accounts() -> AccountList:
-            return await accounts.list_accounts()
+            return await _call("list_accounts", accounts.list_accounts())
 
     def _register_read_tools(self, mail: MailService) -> None:
         """read 기능의 도구를 등록한다. 설명에 쓰는 숫자는 Limits에서 가져와 실제 검증과 맞춘다."""
@@ -181,7 +206,7 @@ class McpApplication:
         async def list_folders(
             account: Annotated[str, Field(description="계정 별칭(list_accounts의 name)")],
         ) -> FolderList:
-            return await _call(mail.list_folders(account))
+            return await _call("list_folders", mail.list_folders(account))
 
         @self._mcp.tool(
             description=(
@@ -233,6 +258,7 @@ class McpApplication:
             ] = None,
         ) -> SearchResult:
             return await _call(
+                "search_messages",
                 mail.search_messages(
                     account=account,
                     folder=folder,
@@ -244,7 +270,7 @@ class McpApplication:
                     limit=limit,
                     include_preview=include_preview,
                     cursor=cursor,
-                )
+                ),
             )
 
         @self._mcp.tool(
@@ -276,7 +302,7 @@ class McpApplication:
                 int, Field(description="본문을 이어 읽을 위치. ids가 1개일 때만")
             ] = 0,
         ) -> MessageBatch:
-            return await _call(mail.get_messages(ids, max_chars, offset))
+            return await _call("get_messages", mail.get_messages(ids, max_chars, offset))
 
         @self._mcp.tool(
             description=(
@@ -291,7 +317,7 @@ class McpApplication:
             id: Annotated[str, Field(description="메일 id")],
             part: Annotated[str, Field(description="get_messages가 준 attachments[].part")],
         ) -> Image:
-            content = await _call(mail.get_attachment(id, part))
+            content = await _call("get_attachment", mail.get_attachment(id, part))
             return Image(data=content.data, format=content.content_type.split("/", 1)[1])
 
     def _register_move_tool(self, mail: MailService) -> None:
@@ -315,7 +341,7 @@ class McpApplication:
             ],
             folder: Annotated[str, Field(description="도착 폴더 이름(list_folders의 name)")],
         ) -> MoveResult:
-            return await _call(mail.move_messages(ids, folder))
+            return await _call("move_messages", mail.move_messages(ids, folder))
 
     def _register_trash_tool(self, mail: MailService) -> None:
         """trash 기능의 도구를 등록한다."""
@@ -337,7 +363,7 @@ class McpApplication:
                 Field(description=f"search_messages가 준 id 목록. 1~{lim.move_max_ids}개"),
             ],
         ) -> MoveResult:
-            return await _call(mail.trash_messages(ids))
+            return await _call("trash_messages", mail.trash_messages(ids))
 
     def asgi_app(self) -> ASGIApp:
         """인증까지 붙인 최종 ASGI 앱을 만든다."""
