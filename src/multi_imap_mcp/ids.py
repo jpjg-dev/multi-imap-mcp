@@ -62,10 +62,16 @@ class _OpaqueCodec:
         account, folder, first, second = values
         texts_ok = isinstance(account, str) and isinstance(folder, str) and account and folder
         ints = (first, second)
-        ints_ok = all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in ints)
+        # UID와 UIDVALIDITY는 IMAP에서 32비트 양의 정수다(RFC 3501). 넘는 값은 위조다.
+        ints_ok = all(
+            isinstance(v, int) and not isinstance(v, bool) and 0 < v <= _MAX_UINT32 for v in ints
+        )
         if not (texts_ok and ints_ok):
             raise DecodeError("형식이 맞지 않는 값")
         return account, folder, first, second
+
+
+_MAX_UINT32 = 2**32 - 1
 
 
 class MessageIdCodec:

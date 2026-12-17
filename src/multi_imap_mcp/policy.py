@@ -13,11 +13,15 @@ from collections.abc import Iterable, Mapping
 
 from .config import AccountRegistry, ConfigError
 
-# 1차에서 실제로 동작하는 기능
-FEATURE_READ = "read"
+# 실제로 동작하는 기능
+FEATURE_READ = "read"  # 폴더 목록, 검색, 본문·첨부 조회
+FEATURE_MOVE = "move"  # 허용 폴더끼리 이동
+# 휴지통으로 보내기. 사용자 눈에는 "삭제"라서 move와 따로 켠다.
+# 분류는 시키되 지우는 건 막고 싶은 경우와 그 반대를 모두 표현하기 위해서다.
+FEATURE_TRASH = "trash"
 # 이름은 정해 두었지만 아직 만들지 않은 기능. 설정에 넣으면 조용히 무시하지 않고 시작을 멈춘다.
-_RESERVED_FEATURES = frozenset({"flag", "move"})
-_SUPPORTED_FEATURES = frozenset({FEATURE_READ})
+_RESERVED_FEATURES = frozenset({"flag"})
+_SUPPORTED_FEATURES = frozenset({FEATURE_READ, FEATURE_MOVE, FEATURE_TRASH})
 # 기능을 따로 적지 않았을 때의 기본값
 _DEFAULT_FEATURES = frozenset({FEATURE_READ})
 # 받은편지함은 IMAP 표준에서 대소문자를 가리지 않는 유일한 이름이다(RFC 3501 5.1).
@@ -84,16 +88,27 @@ class AccessPolicy:
                 raise ConfigError(f"{label}: 알 수 없는 값입니다: '{value}'")
         return frozenset(values)
 
+    def enabled(self, feature: str) -> bool:
+        """이 기능의 도구를 등록할지. 어느 계정도 켜지 않았다면 도구를 보이지 않게 한다."""
+        return any(feature in f for f in self._features.values())
+
     @property
     def read_enabled(self) -> bool:
-        """읽기 도구를 등록할지. 어느 계정도 읽기를 켜지 않았다면 도구를 보이지 않게 한다."""
-        return any(FEATURE_READ in f for f in self._features.values())
+        return self.enabled(FEATURE_READ)
+
+    def can(self, account: str, feature: str) -> bool:
+        """이 계정에서 이 기능이 켜져 있는지. 모르는 계정은 언제나 거절한다."""
+        return feature in self._features.get(account, frozenset())
 
     def can_read(self, account: str) -> bool:
         """이 계정에서 읽기 기능이 켜져 있는지."""
-        return FEATURE_READ in self._features.get(account, frozenset())
+        return self.can(account, FEATURE_READ)
+
+    def listed(self, account: str, folder: str) -> bool:
+        """이 폴더가 계정의 허용 폴더 목록에 있는지. 기능은 따지지 않는다."""
+        policy = self._folders.get(account)
+        return policy is not None and policy.allows(folder)
 
     def allows_folder(self, account: str, folder: str) -> bool:
-        """이 계정의 이 폴더를 읽어도 되는지. 모르는 계정은 언제나 거절한다."""
-        policy = self._folders.get(account)
-        return policy is not None and self.can_read(account) and policy.allows(folder)
+        """이 계정의 이 폴더를 읽어도 되는지."""
+        return self.can_read(account) and self.listed(account, folder)

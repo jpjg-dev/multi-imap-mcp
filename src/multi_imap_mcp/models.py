@@ -124,7 +124,7 @@ class SearchResult(BaseModel):
 
 
 class MessageError(BaseModel):
-    """get_messages에서 가져오지 못한 메일 한 통과 그 이유."""
+    """처리하지 못한 메일 한 통과 그 이유(get_messages·move_messages·trash_messages 공용)."""
 
     id: str
     error: str
@@ -134,4 +134,21 @@ class MessageBatch(BaseModel):
     """get_messages 도구의 응답."""
 
     messages: list[Message]
+    errors: list[MessageError]
+
+
+class MovedMessage(BaseModel):
+    """옮긴 메일 한 통."""
+
+    id: str  # 요청에 준 원래 id. 옮긴 뒤에는 더 쓸 수 없다
+    folder: str  # 도착 폴더
+    # 도착 폴더에서의 새 id. 서버가 새 위치를 알려 주지 않으면 null이고,
+    # 그때는 도착 폴더를 다시 검색해 찾는다.
+    new_id: str | None = None
+
+
+class MoveResult(BaseModel):
+    """move_messages·trash_messages 도구의 응답."""
+
+    moved: list[MovedMessage]
     errors: list[MessageError]

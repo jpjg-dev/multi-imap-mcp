@@ -6,6 +6,7 @@ IMAPClient 라이브러리를 쓰는 곳은 이 모듈뿐이다. 다른 모듈�
 
 from __future__ import annotations
 
+import re
 import ssl
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -33,6 +34,9 @@ class ImapError(Exception):
     # 폴더를 열 수 없음(없거나 선택 불가). 서비스가 folder_not_allowed로 바꿔 내보낸다.
     # 없는 폴더와 허용하지 않은 폴더를 구분해 주지 않기 위해서다.
     FOLDER_MISSING = "folder_missing"
+    # 서버가 MOVE(RFC 6851)를 지원하지 않음. 복사 후 지우기로 흉내 내지 않는다.
+    # 그 방식은 EXPUNGE가 다른 메일까지 영구 삭제할 수 있어서다.
+    MOVE_UNSUPPORTED = "move_unsupported"
 
     def __init__(self, code: str) -> None:
         super().__init__(code)
@@ -61,6 +65,14 @@ class SearchQuery:
     since: date | None = None
     before: date | None = None
     unseen: bool = False
+
+
+@dataclass(frozen=True)
+class MoveOutcome:
+    """이동 결과. 서버가 COPYUID를 주지 않으면 uidvalidity가 None이고 new_uids가 비어 있다."""
+
+    uidvalidity: int | None  # 도착 폴더의 UIDVALIDITY
+    new_uids: dict[int, int]  # 원래 UID → 도착 폴더의 새 UID
 
 
 @dataclass(frozen=True)
@@ -93,12 +105,15 @@ _SUMMARY_ITEMS = ["BODY.PEEK[HEADER]", "INTERNALDATE", "FLAGS", "RFC822.SIZE", "
 _FULL_ITEMS = ["BODY.PEEK[]", "INTERNALDATE", "FLAGS", "RFC822.SIZE", "BODYSTRUCTURE"]
 # 한 번의 FETCH에 넣을 UID 수. 명령 줄이 너무 길어지지 않게 나눈다.
 _FETCH_BATCH = 100
+# 응답 코드 [COPYUID <uidvalidity> <원래 UID 집합> <새 UID 집합>] (RFC 4315)
+_COPYUID = re.compile(rb"COPYUID\s+(\d+)\s+([\d:,]+)\s+([\d:,]+)", re.IGNORECASE)
 
 
 class MailboxSession:
     """로그인된 접속 하나. 도구 호출 한 번 동안만 살아 있다.
 
-    폴더는 항상 읽기 전용(EXAMINE)으로 연다. 실수로라도 메일함 상태를 바꾸지 않기 위해서다.
+    폴더는 기본으로 읽기 전용(EXAMINE)으로 연다. 실수로라도 메일함 상태를 바꾸지 않기 위해서다.
+    쓰기로 여는 것은 이동처럼 메일함을 바꾸는 작업에서 명시적으로 요청할 때뿐이다.
     """
 
     def __init__(self, client: IMAPClient) -> None:
@@ -116,10 +131,13 @@ class MailboxSession:
             entries.append(FolderEntry(name=str(name), role=role, selectable=selectable))
         return entries
 
-    def select(self, folder: str) -> int:
-        """폴더를 읽기 전용으로 열고 UIDVALIDITY를 돌려준다. 열 수 없으면 FOLDER_MISSING."""
+    def select(self, folder: str, writable: bool = False) -> int:
+        """폴더를 열고 UIDVALIDITY를 돌려준다. 열 수 없으면 FOLDER_MISSING.
+
+        writable을 주지 않으면 읽기 전용(EXAMINE)으로 연다.
+        """
         try:
-            response = self._client.select_folder(folder, readonly=True)
+            response = self._client.select_folder(folder, readonly=not writable)
         except IMAPClientAbortError:
             raise  # 접속이 끊긴 것은 폴더 문제가 아니다. 바깥에서 connection_failed로 분류한다
         except IMAPClientError:
@@ -146,6 +164,50 @@ class MailboxSession:
                 if b"INTERNALDATE" in data:
                     result[int(uid)] = self._aware(data[b"INTERNALDATE"])
         return result
+
+    def existing(self, uids: list[int]) -> set[int]:
+        """선택한 폴더에 아직 있는 UID만 돌려준다.
+
+        MOVE는 없는 UID를 조용히 건너뛰므로, 무엇을 옮겼는지 정확히 답하려면 먼저 확인한다.
+        """
+        found: set[int] = set()
+        for start in range(0, len(uids), _FETCH_BATCH):
+            batch = uids[start : start + _FETCH_BATCH]
+            found.update(int(uid) for uid in self._client.fetch(batch, ["FLAGS"]))
+        return found & set(uids)
+
+    def move(self, uids: list[int], folder: str) -> MoveOutcome:
+        """선택한 폴더의 메일을 folder로 옮긴다.
+
+        새 UID는 서버가 COPYUID를 알려 줄 때만 채운다. 폴더는 writable로 열어 두어야 한다.
+        """
+        if not self._client.has_capability("MOVE"):
+            raise ImapError(ImapError.MOVE_UNSUPPORTED)
+        untagged = getattr(getattr(self._client, "_imap", None), "untagged_responses", None)
+        if isinstance(untagged, dict):
+            untagged.pop("COPYUID", None)  # 이전 명령의 응답이 섞이지 않게 비운다
+        try:
+            self._client.move(uids, folder)
+        except IMAPClientAbortError:
+            raise
+        except IMAPClientError:
+            # 도착 폴더가 없거나 서버가 거절함. 원인 문구에는 서버 응답이 들어 있어 버린다.
+            raise ImapError(ImapError.FOLDER_MISSING) from None
+        # imaplib은 응답 코드 [COPYUID ...]를 꼬리(tagged)·중간(untagged) 응답 어느 쪽에 오든
+        # untagged_responses["COPYUID"]에 이름을 뗀 채("<uidvalidity> <원래> <새>") 모아 둔다.
+        # IMAPClient.move()의 반환값에는 이 정보가 없다.
+        texts: list[bytes] = []
+        if isinstance(untagged, dict):
+            texts += [b"COPYUID " + v for v in untagged.pop("COPYUID", []) if isinstance(v, bytes)]
+        validity: int | None = None
+        mapping: dict[int, int] = {}
+        for text in texts:
+            for found_validity, old_set, new_set in _COPYUID.findall(text):
+                old, new = _expand(old_set), _expand(new_set)
+                if len(old) == len(new):
+                    validity = int(found_validity)
+                    mapping.update(zip(old, new, strict=True))
+        return MoveOutcome(validity, mapping)
 
     def fetch_summaries(self, uids: list[int]) -> list[FetchedMail]:
         """목록용 정보(헤더, 수신 시각, 표시, 크기)를 가져온다."""
@@ -183,6 +245,19 @@ class MailboxSession:
         if value is None:
             return datetime.fromtimestamp(0, UTC)
         return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _expand(uid_set: bytes) -> list[int]:
+    """ "3,5:7" 같은 UID 집합을 순서대로 펼친다(RFC 4315는 두 집합의 순서가 대응한다고 정한다)."""
+    out: list[int] = []
+    for part in uid_set.split(b","):
+        if b":" in part:
+            low, high = (int(x) for x in part.split(b":", 1))
+            step = 1 if high >= low else -1
+            out.extend(range(low, high + step, step))
+        elif part:
+            out.append(int(part))
+    return out
 
 
 def _has_attachments(structure) -> bool:

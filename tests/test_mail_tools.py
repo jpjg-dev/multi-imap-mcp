@@ -16,7 +16,7 @@ from fakes import T0, FakeGateway, html_only_mail, image_only_mail, mailbox, pla
 from multi_imap_mcp.config import AccountRegistry, Limits, ServerSettings
 from multi_imap_mcp.ids import MessageIdCodec, MessageRef
 from multi_imap_mcp.imap_client import ImapError
-from multi_imap_mcp.policy import AccessPolicy
+from multi_imap_mcp.policy import FEATURE_MOVE, FEATURE_TRASH, AccessPolicy
 from multi_imap_mcp.server import McpApplication
 from multi_imap_mcp.service import AccountService, MailService
 
@@ -61,13 +61,20 @@ def default_mailboxes():
 class Harness:
     """테스트 클라이언트와 가짜 게이트웨이를 묶어 도구 호출을 짧게 쓰게 한다."""
 
-    def __init__(self, gateway: FakeGateway, env=None) -> None:
+    def __init__(self, gateway: FakeGateway, env=None, allow: str | None = None) -> None:
         self.gateway = gateway
         registry = AccountRegistry.from_env(env or ENV)
-        policy = AccessPolicy.from_registry(registry, None)
+        policy = AccessPolicy.from_registry(registry, allow)
         settings = ServerSettings(_env_file=None, mcp_api_key=SecretStr(TOKEN))
         mail = MailService(registry, gateway, policy, Limits())
-        app = McpApplication(settings, AccountService(registry, gateway), mail)
+        app = McpApplication(
+            settings,
+            AccountService(registry, gateway),
+            mail,
+            read_enabled=policy.read_enabled,
+            move_enabled=policy.enabled(FEATURE_MOVE),
+            trash_enabled=policy.enabled(FEATURE_TRASH),
+        )
         self.client = TestClient(app.asgi_app())
         self.texts: list[str] = []  # 모든 응답 원문(유출 검사용)
 
@@ -104,6 +111,8 @@ def h():
     for text in harness.texts:
         for secret in SECRETS:
             assert secret not in text
+    # 읽기 도구는 폴더를 언제나 읽기 전용으로 연다.
+    assert not any(e[0] == "select" and e[2] for e in harness.gateway.log)
 
 
 def ids_by_subject(h: Harness, **kwargs) -> dict[str, str]:
@@ -292,7 +301,7 @@ def test_fabricated_id_for_other_folder_is_rejected(h):
     assert h.ok("get_messages", ids=[other])["errors"][0]["error"] == "folder_not_allowed"
     assert "folder_not_allowed" in h.error("get_attachment", id=forged, part="1")
     # 비밀 폴더는 한 번도 열리지 않았다.
-    assert ("select", "비밀") not in h.gateway.log
+    assert not any(e[:2] == ("select", "비밀") for e in h.gateway.log)
 
 
 def test_bad_ids(h):

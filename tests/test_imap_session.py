@@ -173,3 +173,79 @@ def test_fetch_dates_asks_only_for_internaldate():
     dates = MailboxSession(client).fetch_dates([1, 2])
     assert dates == {1: RECEIVED, 2: RECEIVED}
     assert client.calls[-1] == ("fetch", [1, 2], ["INTERNALDATE"])
+
+
+class _FakeImaplib:
+    """imaplib 객체 대역. 중간 응답의 응답 코드를 imaplib처럼 이름을 뗀 채 모아 둔다."""
+
+    def __init__(self) -> None:
+        self.untagged_responses: dict = {}
+
+
+class MoveClient(RecordingClient):
+    """MOVE를 지원하는 IMAPClient 대역."""
+
+    def __init__(self, tagged=b"Move completed.", untagged=None, capable=True, fail=False):
+        super().__init__()
+        self._imap = _FakeImaplib()
+        self._tagged, self._untagged = tagged, untagged
+        self._capable, self._fail = capable, fail
+
+    def has_capability(self, name):
+        return self._capable and name == "MOVE"
+
+    def move(self, uids, folder):
+        self.calls.append(("move", list(uids), folder))
+        if self._fail:
+            raise IMAPClientError("NO [TRYCREATE] 원문")
+        if self._untagged is not None:
+            self._imap.untagged_responses["COPYUID"] = [self._untagged]
+        return self._tagged
+
+
+def test_select_writable_uses_select_not_examine():
+    client = RecordingClient()
+    MailboxSession(client).select("INBOX", writable=True)
+    assert client.calls == [("select", "INBOX", False)]
+
+
+def test_move_reads_copyuid_ranges_from_imaplib_responses():
+    # imaplib은 꼬리 응답의 [COPYUID ...]도 untagged_responses에 모은다.
+    # move()의 반환값은 보지 않는다.
+    client = MoveClient(tagged=None, untagged=b"77 3,5:6 10:12")
+    outcome = MailboxSession(client).move([3, 5, 6], "보관")
+    assert client.calls == [("move", [3, 5, 6], "보관")]
+    assert outcome.uidvalidity == 77 and outcome.new_uids == {3: 10, 5: 11, 6: 12}
+
+
+def test_move_reads_copyuid_from_untagged_response_and_ignores_old_ones():
+    client = MoveClient(untagged=b"88 4 20")
+    client._imap.untagged_responses["COPYUID"] = [b"1 1 1"]  # 이전 명령의 찌꺼기
+    outcome = MailboxSession(client).move([4], "보관")
+    assert outcome.uidvalidity == 88 and outcome.new_uids == {4: 20}
+    assert "COPYUID" not in client._imap.untagged_responses
+
+
+def test_move_without_copyuid():
+    outcome = MailboxSession(MoveClient()).move([4], "보관")
+    assert outcome.uidvalidity is None and outcome.new_uids == {}
+
+
+def test_move_without_capability_does_not_fall_back_to_copy_and_expunge():
+    client = MoveClient(capable=False)
+    with pytest.raises(ImapError) as exc:
+        MailboxSession(client).move([4], "보관")
+    assert exc.value.code == ImapError.MOVE_UNSUPPORTED
+    assert client.calls == []
+
+
+def test_move_rejected_by_server_hides_server_text():
+    with pytest.raises(ImapError) as exc:
+        MailboxSession(MoveClient(fail=True)).move([4], "없음")
+    assert exc.value.code == ImapError.FOLDER_MISSING and "원문" not in str(exc.value)
+
+
+def test_existing_returns_only_uids_still_present():
+    client = RecordingClient()
+    assert MailboxSession(client).existing([1, 2]) == {1, 2}
+    assert client.calls == [("fetch", [1, 2], ["FLAGS"])]

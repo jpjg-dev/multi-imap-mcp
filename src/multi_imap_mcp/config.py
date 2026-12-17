@@ -45,6 +45,8 @@ class Account(BaseModel):
     # 접근 정책의 원문 값. 해석과 검증은 policy 모듈이 한다(이 모듈은 읽기만 책임진다).
     allow: str | None = None  # IMAP_<N>_ALLOW. 비우면 MCP_ALLOW를 따른다
     folders: str | None = None  # IMAP_<N>_FOLDERS. 비우면 INBOX만
+    # IMAP_<N>_TRASH. 휴지통 폴더 이름. 비우면 서버의 \Trash 표시나 흔한 이름으로 찾는다
+    trash: str | None = None
 
     @field_validator("name")
     @classmethod
@@ -103,6 +105,7 @@ class AccountRegistry:
                 password=SecretStr(env[prefix + "PASS"]),
                 allow=env.get(prefix + "ALLOW"),
                 folders=env.get(prefix + "FOLDERS"),
+                trash=(env.get(prefix + "TRASH") or "").strip() or None,
             )
         except ValidationError as exc:
             # pydantic 오류 원문에는 입력값이 들어 있으므로 사유만 꺼내 쓴다.
@@ -175,6 +178,8 @@ class Limits(BaseModel):
     # 묶어 두기 위해서다. 넘으면 다음 커서로 이어 간다.
     search_scan_max: int = 500
     get_messages_max_ids: int = 10  # get_messages 한 번에 받을 수 있는 메일 수
+    # move_messages·trash_messages 한 번에 옮길 수 있는 메일 수. 잘못된 지시 한 번의 피해를 묶는다.
+    move_max_ids: int = 10
     body_chars_default: int = 8000  # 메일 한 통당 본문 기본 상한
     body_chars_min: int = 500
     body_chars_max: int = 50000

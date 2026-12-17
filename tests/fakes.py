@@ -19,6 +19,7 @@ from multi_imap_mcp.imap_client import (
     FolderEntry,
     ImapError,
     ImapGateway,
+    MoveOutcome,
     SearchQuery,
 )
 from multi_imap_mcp.mail_parser import MessageParser
@@ -106,12 +107,24 @@ class FakeFolder:
 
 
 class FakeSession:
-    """MailboxSession과 같은 메서드를 가진 가짜. 메일함을 바꾸는 메서드는 없다."""
+    """MailboxSession과 같은 메서드를 가진 가짜.
 
-    def __init__(self, folders: dict[str, FakeFolder], log: list) -> None:
+    move는 쓰기로 연 폴더에서만 동작한다(실제 서버가 EXAMINE 상태의 MOVE를 거절하듯).
+    """
+
+    def __init__(
+        self,
+        folders: dict[str, FakeFolder],
+        log: list,
+        move_supported: bool = True,
+        copyuid: bool = True,
+    ) -> None:
         self._folders = folders
         self._selected: FakeFolder | None = None
+        self._writable = False
         self._log = log
+        self._move_supported = move_supported
+        self._copyuid = copyuid
 
     def list_folders(self) -> list[FolderEntry]:
         # 실제 세션처럼 INBOX에는 inbox 역할을 붙인다.
@@ -120,13 +133,40 @@ class FakeSession:
             for name, f in self._folders.items()
         ]
 
-    def select(self, folder: str) -> int:
-        key = "INBOX" if folder.upper() == "INBOX" else folder
+    def select(self, folder: str, writable: bool = False) -> int:
+        key = self._key(folder)
         if key not in self._folders:
             raise ImapError(ImapError.FOLDER_MISSING)
         self._selected = self._folders[key]
-        self._log.append(("select", key))
+        self._writable = writable
+        self._log.append(("select", key, writable))
         return self._selected.uidvalidity
+
+    @staticmethod
+    def _key(folder: str) -> str:
+        return "INBOX" if folder.upper() == "INBOX" else folder
+
+    def existing(self, uids: list[int]) -> set[int]:
+        assert self._selected is not None
+        return {u for u in uids if u in self._selected.mails}
+
+    def move(self, uids: list[int], folder: str) -> MoveOutcome:
+        assert self._selected is not None and self._writable, "읽기 전용 폴더에서 MOVE"
+        if not self._move_supported:
+            raise ImapError(ImapError.MOVE_UNSUPPORTED)
+        dest = self._folders.get(self._key(folder))
+        if dest is None:
+            raise ImapError(ImapError.FOLDER_MISSING)
+        self._log.append(("move", list(uids), self._key(folder)))
+        mapping: dict[int, int] = {}
+        for uid in uids:
+            if uid in self._selected.mails:
+                new_uid = max(dest.mails, default=dest.uidvalidity * 1000) + 1
+                dest.mails[new_uid] = self._selected.mails.pop(uid)
+                mapping[uid] = new_uid
+        if not self._copyuid:
+            return MoveOutcome(None, {})
+        return MoveOutcome(dest.uidvalidity, mapping)
 
     def search(self, query: SearchQuery) -> list[int]:
         # 실제 서버처럼 날짜 단위로만 거른다. 시각과 글자는 서비스가 다시 거른다.
@@ -185,8 +225,12 @@ class FakeGateway(ImapGateway):
         self,
         mailboxes: dict[str, dict[str, FakeFolder]] | None = None,
         failures: dict[str, str] | None = None,
+        move_supported: bool = True,
+        copyuid: bool = True,
     ) -> None:
         super().__init__(timeout=1)
+        self._move_supported = move_supported
+        self._copyuid = copyuid
         self.mailboxes = mailboxes or {}
         self._failures = failures or {}
         self.connections: Counter[str] = Counter()
@@ -197,7 +241,9 @@ class FakeGateway(ImapGateway):
         self.connections[account.name] += 1
         if account.name in self._failures:
             raise ImapError(self._failures[account.name])
-        yield FakeSession(self.mailboxes.get(account.name, {}), self.log)
+        yield FakeSession(
+            self.mailboxes.get(account.name, {}), self.log, self._move_supported, self._copyuid
+        )
 
 
 def mailbox(*raws: bytes, start_uid: int = 1, **kwargs) -> FakeFolder:

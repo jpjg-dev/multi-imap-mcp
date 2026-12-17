@@ -6,6 +6,7 @@ MCP(전송 방식)도 IMAPClient(라이브러리)도 모른다. 레지스트리�
 
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -15,7 +16,14 @@ import anyio
 
 from .config import Account, AccountRegistry, Limits
 from .ids import CursorCodec, DecodeError, MessageIdCodec, MessageRef, SearchCursor
-from .imap_client import FetchedMail, ImapError, ImapGateway, MailboxSession, SearchQuery
+from .imap_client import (
+    FetchedMail,
+    FolderEntry,
+    ImapError,
+    ImapGateway,
+    MailboxSession,
+    SearchQuery,
+)
 from .mail_parser import Address as ParsedAddress
 from .mail_parser import HeaderInfo, MessageParser
 from .models import (
@@ -31,9 +39,11 @@ from .models import (
     MessageBatch,
     MessageError,
     MessageSummary,
+    MovedMessage,
+    MoveResult,
     SearchResult,
 )
-from .policy import AccessPolicy, FolderPolicy
+from .policy import FEATURE_MOVE, FEATURE_TRASH, AccessPolicy, FolderPolicy
 
 
 class RequestError(Exception):
@@ -50,6 +60,9 @@ class RequestError(Exception):
     NOT_FOUND = "not_found"
     UNSUPPORTED_TYPE = "unsupported_type"
     TOO_LARGE = "too_large"
+    FEATURE_DISABLED = "feature_disabled"  # 이 계정에서 그 기능이 꺼져 있음
+    TRASH_NOT_FOUND = "trash_not_found"  # 휴지통 폴더를 찾지 못함(IMAP_<N>_TRASH로 지정 가능)
+    ALREADY_IN_FOLDER = "already_in_folder"  # 이미 도착 폴더에 있음
 
     def __init__(self, code: str, detail: str | None = None) -> None:
         # detail은 AI가 인자를 고칠 수 있게 돕는 고정 문구만 넣는다(사용자 데이터 금지).
@@ -503,6 +516,209 @@ class MailService:
             raise RequestError(RequestError.TOO_LARGE)
         return AttachmentContent(content_type=content_type, data=data)
 
+    # --- move_messages / trash_messages ---
+
+    # 서버가 \Trash 표시를 주지 않을 때 휴지통으로 볼 이름. 앞에 있을수록 먼저 쓴다.
+    _TRASH_NAMES = ("휴지통", "Trash", "Deleted Messages", "Deleted Items", "지운편지함")
+
+    async def move_messages(self, ids: list[str], folder: str) -> MoveResult:
+        """메일을 같은 계정의 허용 폴더로 옮긴다. 출발·도착 폴더가 모두 허용 목록에 있어야 한다."""
+        destination = FolderPolicy.canonical((folder or "").strip())
+        if not destination:
+            raise RequestError(RequestError.INVALID_ARGUMENT, "folder가 비어 있다")
+        return await self._move(ids, FEATURE_MOVE, destination)
+
+    async def trash_messages(self, ids: list[str]) -> MoveResult:
+        """메일을 그 계정의 휴지통으로 옮긴다. 영구 삭제는 하지 않는다.
+
+        휴지통은 허용 폴더 목록에 없어도 보낼 수 있다(읽으려면 목록에 있어야 한다).
+        """
+        return await self._move(ids, FEATURE_TRASH, None)
+
+    async def _move(self, ids: list[str], feature: str, destination: str | None) -> MoveResult:
+        """id를 계정별로 묶어 옮긴다. 일부가 실패해도 나머지는 처리한다."""
+        limit = self._limits.move_max_ids
+        if not 1 <= len(ids) <= limit:
+            raise RequestError(RequestError.INVALID_ARGUMENT, f"ids는 1~{limit}개")
+
+        outcomes: dict[str, MovedMessage | str] = {}
+        by_account: OrderedDict[str, dict[str, MessageRef]] = OrderedDict()
+        for raw_id in dict.fromkeys(ids):
+            try:
+                ref = self._resolve_for(raw_id, feature)
+            except RequestError as exc:
+                outcomes[raw_id] = exc.code
+                continue
+            by_account.setdefault(ref.account, {})[raw_id] = ref
+
+        async def run(name: str, refs: dict[str, MessageRef]) -> None:
+            target = self._registry.get(name)
+            assert target is not None  # _resolve_for가 이미 확인했다
+            try:
+                done = await _in_thread(lambda: self._move_sync(target, refs, feature, destination))
+            except ImapError as exc:
+                done = dict.fromkeys(refs, exc.code)
+            outcomes.update(done)
+
+        async with anyio.create_task_group() as group:
+            for name, refs in by_account.items():
+                group.start_soon(run, name, refs)
+
+        moved: list[MovedMessage] = []
+        errors: list[MessageError] = []
+        for raw_id in dict.fromkeys(ids):
+            outcome = outcomes[raw_id]
+            if isinstance(outcome, MovedMessage):
+                moved.append(outcome)
+            else:
+                errors.append(MessageError(id=raw_id, error=outcome))
+        return MoveResult(moved=moved, errors=errors)
+
+    def _move_sync(
+        self,
+        target: Account,
+        refs: dict[str, MessageRef],
+        feature: str,
+        destination: str | None,
+    ) -> dict[str, MovedMessage | str]:
+        """접속 하나로 한 계정의 메일을 출발 폴더별로 옮긴다.
+
+        도중에 접속이 끊기면 이미 옮긴 메일은 그대로 보고하고, 처리하지 못한 메일에만 원인을 붙인다.
+        """
+        out: dict[str, MovedMessage | str] = {}
+        try:
+            with self._gateway.open_session(target) as session:
+                entries = [e for e in session.list_folders() if e.selectable]
+                if feature == FEATURE_TRASH:
+                    dest = self._find_trash(entries, target)
+                    if dest is None:
+                        return dict.fromkeys(refs, RequestError.TRASH_NOT_FOUND)
+                else:
+                    assert destination is not None
+                    dest = self._server_name(entries, destination)
+                    if not self._may_move_into(target, entries, dest):
+                        return dict.fromkeys(refs, RequestError.FOLDER_NOT_ALLOWED)
+                    assert dest is not None
+
+                by_folder: OrderedDict[str, dict[str, MessageRef]] = OrderedDict()
+                for raw_id, ref in refs.items():
+                    if FolderPolicy.canonical(ref.folder) == FolderPolicy.canonical(dest):
+                        out[raw_id] = RequestError.ALREADY_IN_FOLDER
+                    else:
+                        by_folder.setdefault(ref.folder, {})[raw_id] = ref
+                for folder, group in by_folder.items():
+                    out.update(self._move_folder(session, target.name, folder, group, dest))
+        except ImapError as exc:
+            for raw_id in refs:
+                out.setdefault(raw_id, exc.code)
+        return out
+
+    def _may_move_into(self, target: Account, entries: list[FolderEntry], dest: str | None) -> bool:
+        """move_messages의 도착 폴더 검사. 서버에 있고, 허용 목록에 있고, 휴지통이 아니어야 한다.
+
+        휴지통은 trash 기능이 켜진 계정에서만 이동으로 보낼 수 있다. 휴지통을 못 알아보면
+        삭제가 새어 나가므로 휴지통 후보는 넓게 잡고 대소문자를 가리지 않는다.
+        """
+        if dest is None or not self._policy.listed(target.name, dest):
+            return False
+        if dest.casefold() in self._trash_like(entries, target):
+            return self._policy.can(target.name, FEATURE_TRASH)
+        return True
+
+    @staticmethod
+    def _server_name(entries: list[FolderEntry], name: str) -> str | None:
+        """요청한 폴더 이름을 서버의 실제 이름으로 바꾼다. 없거나 애매하면 None.
+
+        대소문자를 가리지 않는 서버에서 "deleted items"가 "Deleted Items"로 열리는 것을
+        정책 검사가 놓치지 않게, 이후 검사는 모두 서버의 실제 이름으로 한다.
+        """
+        wanted = FolderPolicy.canonical(name)
+        for entry in entries:
+            if FolderPolicy.canonical(entry.name) == wanted:
+                return FolderPolicy.canonical(entry.name)
+        loose = [e.name for e in entries if e.name.casefold() == wanted.casefold()]
+        return FolderPolicy.canonical(loose[0]) if len(loose) == 1 else None
+
+    @classmethod
+    def _looks_like_trash(cls, name: str) -> bool:
+        """흔한 휴지통 이름이거나, 상위 폴더 아래의 그 이름(예: INBOX.Trash)인지."""
+        known = {n.casefold() for n in cls._TRASH_NAMES}
+        last = re.split(r"[/.]", name)[-1]
+        return name.casefold() in known or last.casefold() in known
+
+    @classmethod
+    def _trash_like(cls, entries: list[FolderEntry], target: Account) -> set[str]:
+        """휴지통으로 볼 폴더 이름들(casefold). 설정값, \\Trash 표시, 흔한 이름을 모두 넣는다."""
+        names = {e.name.casefold() for e in entries if e.role == "trash"}
+        names |= {e.name.casefold() for e in entries if cls._looks_like_trash(e.name)}
+        if target.trash:
+            names.add(target.trash.casefold())
+        return names
+
+    @classmethod
+    def _find_trash(cls, entries: list[FolderEntry], target: Account) -> str | None:
+        """휴지통으로 보낼 폴더. 설정 → 서버의 \\Trash 표시 → 흔한 이름 순서로 찾는다."""
+        if target.trash:
+            return cls._server_name(entries, target.trash) or target.trash
+        for entry in entries:
+            if entry.role == "trash":
+                return entry.name
+        for known in cls._TRASH_NAMES:
+            for entry in entries:
+                if entry.name.casefold() == known.casefold():
+                    return entry.name
+        return next((e.name for e in entries if cls._looks_like_trash(e.name)), None)
+
+    def _move_folder(
+        self,
+        session: MailboxSession,
+        account: str,
+        folder: str,
+        group: dict[str, MessageRef],
+        dest: str,
+    ) -> dict[str, MovedMessage | str]:
+        """출발 폴더 하나의 메일을 dest로 옮긴다."""
+        out: dict[str, MovedMessage | str] = {}
+        try:
+            validity = session.select(folder, writable=True)
+        except ImapError as exc:
+            if exc.code != ImapError.FOLDER_MISSING:
+                raise
+            return dict.fromkeys(group, RequestError.FOLDER_NOT_ALLOWED)
+        wanted: dict[str, MessageRef] = {}
+        for raw_id, ref in group.items():
+            if ref.uidvalidity != validity:
+                out[raw_id] = RequestError.STALE_ID
+            else:
+                wanted[raw_id] = ref
+        present = session.existing([r.uid for r in wanted.values()]) if wanted else set()
+        for raw_id, ref in list(wanted.items()):
+            if ref.uid not in present:
+                out[raw_id] = RequestError.NOT_FOUND
+                del wanted[raw_id]
+        if not wanted:
+            return out
+        try:
+            result = session.move(sorted({r.uid for r in wanted.values()}), dest)
+        except ImapError as exc:
+            if exc.code == ImapError.FOLDER_MISSING:
+                # 도착 폴더가 없거나 서버가 거절했다. 없는 폴더와 허용 안 된 폴더는 구분하지 않는다.
+                return {**out, **dict.fromkeys(wanted, RequestError.FOLDER_NOT_ALLOWED)}
+            raise
+        for raw_id, ref in wanted.items():
+            new_uid = result.new_uids.get(ref.uid)
+            if result.uidvalidity is not None and new_uid is None:
+                # 서버가 옮긴 목록을 알려 줬는데 빠져 있다: 확인과 이동 사이에 지워진 메일이다.
+                out[raw_id] = RequestError.NOT_FOUND
+                continue
+            new_id = (
+                self._ids.encode(MessageRef(account, dest, result.uidvalidity, new_uid))
+                if new_uid is not None and result.uidvalidity is not None
+                else None
+            )
+            out[raw_id] = MovedMessage(id=raw_id, folder=dest, new_id=new_id)
+        return out
+
     # --- 공통 ---
 
     def _account(self, name: str) -> Account:
@@ -511,6 +727,19 @@ class MailService:
         if target is None:
             raise RequestError(RequestError.UNKNOWN_ACCOUNT)
         return target
+
+    def _resolve_for(self, raw_id: str, feature: str) -> MessageRef:
+        """쓰기 기능용 id 검사. 기능이 켜져 있고 출발 폴더가 허용 목록에 있어야 한다."""
+        try:
+            ref = self._ids.decode(raw_id)
+        except DecodeError:
+            raise RequestError(RequestError.INVALID_ARGUMENT, "알 수 없는 id") from None
+        self._account(ref.account)
+        if not self._policy.can(ref.account, feature):
+            raise RequestError(RequestError.FEATURE_DISABLED)
+        if not self._policy.listed(ref.account, ref.folder):
+            raise RequestError(RequestError.FOLDER_NOT_ALLOWED)
+        return ref
 
     def _resolve(self, raw_id: str) -> MessageRef:
         """id를 되읽고 접근 정책을 검사한다. id는 AI가 지어낼 수 있으므로 매번 검사한다."""
