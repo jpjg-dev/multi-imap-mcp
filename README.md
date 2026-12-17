@@ -142,6 +142,10 @@ uv run ruff format --check .
 
 테스트는 실제 메일 서버에 접속하지 않습니다.
 
+## 기여
+
+버그 제보와 PR을 환영합니다. [CONTRIBUTING.md](CONTRIBUTING.md)를 먼저 읽어 주세요. 보안 문제는 [SECURITY.md](SECURITY.md)의 방법으로 비공개로 알려 주세요.
+
 ## 라이선스
 
 [MIT](LICENSE)
