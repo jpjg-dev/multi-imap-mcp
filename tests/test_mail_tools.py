@@ -471,14 +471,16 @@ def test_unexpected_error_is_logged_as_error_without_detail(h, caplog, monkeypat
         raise RuntimeError("server said owner1@kakao.com")
 
     monkeypatch.setattr(MailService, "list_folders", boom)
-    caplog.set_level(logging.INFO, logger="multi_imap_mcp.tools")
-    h.error("list_folders", account="kakao")
+    caplog.set_level(logging.DEBUG)
+    assert h.error("list_folders", account="kakao").endswith(": internal_error")
 
     (record,) = tool_records(caplog)
     assert record.levelno == logging.ERROR
     message = record.getMessage()
-    assert "tool=list_folders status=error code=unexpected type=RuntimeError" in message
-    assert "owner1@kakao.com" not in message
+    assert "tool=list_folders status=error code=internal_error type=RuntimeError" in message
+    # SDK 로그(스택트레이스 포함)에도 예외 메시지가 남지 않는다.
+    assert "owner1@kakao.com" not in caplog.text
+    assert not any(r.exc_info for r in caplog.records)
 
 
 def test_write_tools_are_logged(caplog):

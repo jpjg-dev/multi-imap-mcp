@@ -253,13 +253,16 @@ def test_configure_logging_hides_session_noise(level, tool_shown, session_shown)
     root = logging.getLogger()
     saved_handlers, saved_level = root.handlers[:], root.level
     noisy = logging.getLogger("mcp.server.streamable_http")
-    saved_noisy = noisy.level
+    duplicate = logging.getLogger("mcp.server.mcpserver.server")
+    saved_noisy, saved_duplicate = noisy.level, duplicate.level
     try:
         configure_logging(level)
         assert logging.getLogger("multi_imap_mcp.tools").isEnabledFor(logging.INFO) is tool_shown
         assert noisy.isEnabledFor(logging.INFO) is session_shown
         assert noisy.isEnabledFor(logging.WARNING)
+        assert duplicate.isEnabledFor(logging.INFO) is session_shown
     finally:
         root.handlers[:] = saved_handlers
         root.setLevel(saved_level)
         noisy.setLevel(saved_noisy)
+        duplicate.setLevel(saved_duplicate)

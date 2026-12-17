@@ -62,6 +62,8 @@ _WRITE_GUARD = (
 # 도구 호출 기록. 도구 이름·결과·걸린 시간만 남긴다. 인자(검색어·id·폴더)와 응답 내용은
 # 메일 주소나 내용이 섞일 수 있어 남기지 않는다.
 _log = logging.getLogger("multi_imap_mcp.tools")
+# 예상하지 못한 예외를 AI에게 알릴 때 쓰는 코드. 원인은 서버 로그의 type으로 본다.
+_INTERNAL_ERROR = "internal_error"
 
 
 async def _call[T](tool: str, awaitable: Awaitable[T]) -> T:
@@ -82,14 +84,16 @@ async def _call[T](tool: str, awaitable: Awaitable[T]) -> T:
         _log.warning("tool=%s status=error code=%s ms=%d", tool, exc.code, elapsed())
         raise ToolError(str(exc)) from None
     except Exception as exc:
-        # 예외 메시지에는 서버 응답이 섞일 수 있어 종류 이름만 남긴다.
+        # 예외 메시지에는 서버 응답이 섞일 수 있어 종류 이름만 남긴다. 그대로 다시 던지면
+        # SDK가 메시지와 스택트레이스를 통째로 로그에 남기므로 고정 코드로 바꿔 던진다.
         _log.error(
-            "tool=%s status=error code=unexpected type=%s ms=%d",
+            "tool=%s status=error code=%s type=%s ms=%d",
             tool,
+            _INTERNAL_ERROR,
             type(exc).__name__,
             elapsed(),
         )
-        raise
+        raise ToolError(_INTERNAL_ERROR) from None
     _log.info("tool=%s status=ok ms=%d", tool, elapsed())
     return result
 

@@ -11,9 +11,10 @@ from pydantic import ValidationError
 from .config import ConfigError
 from .server import McpApplication
 
-# 요청마다 세션을 닫는 방식이라 SDK가 요청마다 "Terminating session: None"을 남긴다.
-# 쓸모없는 줄이라 경고 이상만 보이게 한다.
-_NOISY_LOGGERS = ("mcp.server.streamable_http",)
+# 경고 이상만 보이게 할 SDK 로거.
+# - streamable_http: 요청마다 세션을 닫는 방식이라 요청마다 "Terminating session: None"을 남긴다.
+# - mcpserver.server: 도구 실패를 "Tool ... failed"로 한 번 더 남긴다. 도구 호출 기록과 겹친다.
+_NOISY_LOGGERS = ("mcp.server.streamable_http", "mcp.server.mcpserver.server")
 
 
 def configure_logging(level: str) -> None:
