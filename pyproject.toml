@@ -3,6 +3,8 @@ name = "multi-imap-mcp"
 version = "0.0.1"
 description = "Remote MCP server that gives AI agents access to multiple IMAP mailboxes"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "mcp>=2.3,<3",
