@@ -8,6 +8,8 @@ on:
       - "**.md"
       - "docs/**"
       - "LICENSE"
+      # 견본 파일이라 문서로 본다. 예시 토큰 검사 테스트가 읽지만, PR과 다음 코드 푸시에서 돈다.
+      - ".env.example"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/pull_request_template.md"
   # PR은 항상 돈다. 필수 검사로 걸려 있어서, 건너뛰면 문서만 고친 PR이 머지되지 못한다.
