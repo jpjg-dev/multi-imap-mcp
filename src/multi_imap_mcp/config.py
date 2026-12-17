@@ -21,6 +21,11 @@ _ACCOUNT_KEY = re.compile(r"^IMAP_(\d+)_HOST$")
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 # 접근 토큰의 최소 길이. 짧은 토큰은 추측당하기 쉽다.
 _MIN_API_KEY_LENGTH = 24
+# .env.example에 적어 둔 예시 토큰의 표시. 이 글자가 들어 있으면 바꾸지 않은 것으로 보고 거부한다.
+# 예시 값은 공개 저장소에 있어 누구나 알기 때문이다(예전 예시는 24자를 넘어 길이 검사를 통과했다).
+_PLACEHOLDER_KEY_MARK = "change-me"
+# 토큰을 만드는 방법. 오류 메시지에서 안내한다.
+_KEY_HINT = 'python -c "import secrets; print(secrets.token_urlsafe(32))"로 만들 수 있습니다'
 
 
 class ConfigError(ValueError):
@@ -160,8 +165,15 @@ class ServerSettings(BaseSettings):
     @field_validator("mcp_api_key")
     @classmethod
     def _long_enough(cls, v: SecretStr) -> SecretStr:
-        if len(v.get_secret_value()) < _MIN_API_KEY_LENGTH:
-            raise ValueError(f"MCP_API_KEY는 {_MIN_API_KEY_LENGTH}자 이상이어야 합니다")
+        key = v.get_secret_value()
+        if _PLACEHOLDER_KEY_MARK in key.lower():
+            raise ValueError(
+                f"MCP_API_KEY가 .env.example의 예시 값입니다. 무작위 문자열로 바꾸세요. {_KEY_HINT}"
+            )
+        if len(key) < _MIN_API_KEY_LENGTH:
+            raise ValueError(
+                f"MCP_API_KEY는 {_MIN_API_KEY_LENGTH}자 이상이어야 합니다. {_KEY_HINT}"
+            )
         return v
 
     @field_validator("mcp_log_level", mode="before")

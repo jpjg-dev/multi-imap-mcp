@@ -118,6 +118,31 @@ def test_short_api_key_is_rejected():
         ServerSettings(_env_file=None, mcp_api_key=SecretStr("short"))
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "change-me",  # 지금 .env.example의 예시 값
+        "change-me-to-a-long-random-string",  # 예전 예시 값(24자를 넘는다)
+        "CHANGE-ME-please-use-a-random-value-here",
+    ],
+)
+def test_placeholder_api_key_is_rejected(key):
+    with pytest.raises(ValidationError, match="예시 값") as info:
+        ServerSettings(_env_file=None, mcp_api_key=SecretStr(key))
+    assert key not in str(info.value)  # 오류 메시지에 입력값을 싣지 않는다
+
+
+def test_env_example_api_key_does_not_start_the_server():
+    from pathlib import Path
+
+    from dotenv import dotenv_values
+
+    example = Path(__file__).resolve().parents[1] / ".env.example"
+    key = dotenv_values(example, encoding="utf-8")["MCP_API_KEY"]
+    with pytest.raises(ValidationError):
+        ServerSettings(_env_file=None, mcp_api_key=SecretStr(key))
+
+
 # --- 인증 ---
 
 
