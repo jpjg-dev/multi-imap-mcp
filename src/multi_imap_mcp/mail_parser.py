@@ -223,7 +223,13 @@ class HtmlToText:
 
     @staticmethod
     def _inline_link(link) -> None:
-        """링크는 글자와 주소를 함께 남긴다. AI가 어디로 가는 링크인지 볼 수 있어야 한다."""
+        """링크는 글자와 주소를 함께 남긴다. AI가 어디로 가는 링크인지 볼 수 있어야 한다.
+
+        링크 앞에는 공백을 둔다. 붙어 있는 링크들이 한 덩어리(주소+주소)로 이어지면
+        AI가 주소를 잘못 읽는다. 뒤에는 두지 않는다. "여기를"처럼 조사가 떨어지지 않게 하려는
+        것이다. 앞의 공백만으로 링크끼리는 갈린다. 겹친 공백은 BodyCleaner가 하나로 줄인다.
+        """
+        link.insert_before(" ")
         href = (link.get("href") or "").strip()
         text = link.get_text().strip()
         if not href or href.startswith(("#", "javascript:")) or href == text:

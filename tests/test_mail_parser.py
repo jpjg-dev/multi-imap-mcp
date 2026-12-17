@@ -2,7 +2,7 @@
 
 import base64
 
-from fakes import html_only_mail, image_only_mail, plain_mail
+from fakes import b64, html_only_mail, image_only_mail, plain_mail
 from multi_imap_mcp.mail_parser import MessageParser
 
 parser = MessageParser()
@@ -79,3 +79,30 @@ def test_quotes_and_signature_are_kept():
     raw = plain_mail(body="답장입니다.\n\n> 원래 메일\n> 둘째 줄\n\n--\n홍길동 드림")
     text = parser.parse_body(raw).text
     assert "> 원래 메일" in text and "홍길동 드림" in text
+
+
+def _html_mail(html: str) -> bytes:
+    return (
+        "From: a@example.com\r\nTo: b@example.org\r\nSubject: s\r\n"
+        "MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\n" + b64(html.encode())
+    ).encode("ascii")
+
+
+def test_adjacent_links_are_separated():
+    # 글자가 주소와 같은 링크가 붙어 있으면 예전에는 "주소주소"로 이어졌다(이슈 #1).
+    html = (
+        '<p><a href="https://example.com/a?x=1">https://example.com/a?x=1</a>'
+        '<a href="https://example.com/b">https://example.com/b</a>'
+        '<span><a href="https://example.com/c">보기</a></span><a href="https://example.com/d">신청</a></p>'
+    )
+    text = parser.parse_body(_html_mail(html)).text
+    assert "https://example.com/a?x=1 https://example.com/b" in text
+    assert "보기 (https://example.com/c) 신청 (https://example.com/d)" in text
+    assert "  " not in text
+
+
+def test_link_inside_sentence_keeps_single_spaces():
+    html = '<p>자세한 내용은 <a href="https://example.com/x">여기</a>를 보세요.</p>'
+    text = parser.parse_body(_html_mail(html)).text
+    assert text == "자세한 내용은 여기 (https://example.com/x)를 보세요."
