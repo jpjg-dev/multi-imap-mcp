@@ -3,6 +3,14 @@ name: CI
 on:
   push:
     branches: [main]
+    # 문서만 바뀐 푸시는 건너뛴다. 코드·설정·워크플로가 하나라도 바뀌면 돈다.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/pull_request_template.md"
+  # PR은 항상 돈다. 필수 검사로 걸려 있어서, 건너뛰면 문서만 고친 PR이 머지되지 못한다.
   pull_request:
 
 # 포크에서 온 PR도 같은 워크플로를 돈다. 비밀값이 필요 없고 저장소를 읽기만 한다.
