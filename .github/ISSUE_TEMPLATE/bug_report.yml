@@ -1,0 +1,36 @@
+name: 버그 제보
+description: 동작이 이상하거나 오류가 날 때
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        보안 문제(허용하지 않은 폴더 접근, 비밀 노출 등)는 여기 올리지 말고 Security 탭의 비공개 신고를 써 주세요.
+        **비밀번호, 토큰, 메일 주소, 메일 내용은 적지 마세요.**
+  - type: textarea
+    id: what
+    attributes:
+      label: 무슨 일이 있었나
+      description: 어떤 도구를 어떤 인자로 불렀고, 무엇을 기대했고, 무엇이 나왔는지
+    validations:
+      required: true
+  - type: input
+    id: service
+    attributes:
+      label: 메일 서비스
+      placeholder: 예) 카카오메일, 네이버, 다음, 회사 메일(서버 종류를 알면)
+  - type: input
+    id: deploy
+    attributes:
+      label: 실행 방식과 버전
+      placeholder: 예) Render, Docker, uv run / 커밋 해시
+  - type: textarea
+    id: config
+    attributes:
+      label: 관련 설정 (값은 가리고)
+      placeholder: 예) MCP_ALLOW=read,trash, IMAP_1_FOLDERS=INBOX,업무
+  - type: textarea
+    id: logs
+    attributes:
+      label: 오류 코드나 로그
+      render: text

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 보안 문제 신고 (비공개)
+    url: https://github.com/jpjg-dev/multi-imap-mcp/security/advisories/new
+    about: 허용하지 않은 폴더 접근, 기능 우회, 비밀 노출 같은 문제는 여기로 알려 주세요.

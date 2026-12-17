@@ -1,0 +1,20 @@
+name: 기능 제안
+description: 새 기능이나 개선 아이디어
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 어떤 문제를 풀고 싶나
+      description: 지금 무엇이 불편한지, 어떤 상황에서 쓰려는지
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 생각한 방법
+  - type: textarea
+    id: safety
+    attributes:
+      label: 안전성
+      description: 메일함을 바꾸는 기능이면, 기본으로 꺼 두는 방법과 잘못 쓰였을 때의 피해를 적어 주세요
