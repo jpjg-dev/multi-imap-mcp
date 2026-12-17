@@ -1,0 +1,37 @@
+# Dependabot 버전 업데이트 설정
+# https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+#
+# 보안 취약점 업데이트는 이 일정과 별개로 바로 온다(저장소 설정의 Dependabot security updates).
+
+version: 2
+updates:
+  # GitHub Actions (checkout, setup-uv 등). SHA로 고정한 것도 함께 올린다.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci"
+
+  # Python 의존성 (pyproject.toml, uv.lock). 작은 업데이트는 PR 하나로 묶고, 메이저는 따로 받는다.
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      python-minor-patch:
+        update-types: ["minor", "patch"]
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore"
+
+  # Docker 기반 이미지 (python:3.13-slim)
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "chore"
