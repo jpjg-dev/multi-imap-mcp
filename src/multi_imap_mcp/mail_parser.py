@@ -95,6 +95,16 @@ class AttachmentInfo:
 
 
 @dataclass(frozen=True)
+class PartContent:
+    """부분 번호로 찾은 첨부 하나의 내용."""
+
+    content_type: str
+    filename: str | None
+    charset: str | None  # 글자 첨부(csv·txt)가 선언한 문자셋
+    data: bytes  # 전송 인코딩을 푼 바이트
+
+
+@dataclass(frozen=True)
 class ParsedBody:
     """정리한 본문과 첨부 목록."""
 
@@ -329,12 +339,17 @@ class MessageParser:
         image_only = (has_image_part or has_img_tag) and visible <= _IMAGE_ONLY_MAX_CHARS
         return ParsedBody(text=text, source=source, image_only=image_only, attachments=attachments)
 
-    def find_part(self, raw: bytes, number: str) -> tuple[str, bytes] | None:
-        """부분 번호로 첨부 하나를 찾아 (content_type, 디코딩한 바이트)를 돌려준다."""
+    def find_part(self, raw: bytes, number: str) -> PartContent | None:
+        """부분 번호로 첨부 하나를 찾아 형식·이름·문자셋과 디코딩한 바이트를 돌려준다."""
         msg = email.message_from_bytes(raw)
         for candidate, part in self._leaves(msg):
             if candidate == number:
-                return part.get_content_type(), self._payload_bytes(part)
+                return PartContent(
+                    content_type=part.get_content_type(),
+                    filename=self._filename(part),
+                    charset=part.get_content_charset(),
+                    data=self._payload_bytes(part),
+                )
         return None
 
     def _leaves(self, msg: Message, prefix: str = "") -> list[tuple[str, Message]]:
@@ -366,14 +381,18 @@ class MessageParser:
             return "html"
         return "attachment"
 
+    def _filename(self, part: Message) -> str | None:
+        filename = part.get_filename()
+        if not filename:
+            return None
+        # 8비트 이름은 Header 객체로 올 수 있다
+        return self._headers.text(str(filename)) or None
+
     def _attachment(self, number: str, part: Message) -> AttachmentInfo:
         disposition = (part.get_content_disposition() or "").lower()
-        filename = part.get_filename()
-        if filename is not None:
-            filename = str(filename)  # 8비트 이름은 Header 객체로 올 수 있다
         return AttachmentInfo(
             part=number,
-            filename=self._headers.text(filename) or None if filename else None,
+            filename=self._filename(part),
             content_type=part.get_content_type(),
             size_bytes=len(self._payload_bytes(part)),
             # inline 표시가 있거나, 표시가 없어도 Content-ID로 본문이 가리키면 삽입 이미지다.

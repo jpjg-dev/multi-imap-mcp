@@ -80,13 +80,29 @@ class Body(BaseModel):
 
 
 class Attachment(BaseModel):
-    """첨부 또는 본문 내 이미지 한 개. part를 get_attachment에 넘긴다."""
+    """첨부 또는 본문 내 이미지 한 개. part를 get_attachment·read_attachment에 넘긴다."""
 
     part: str
     filename: str | None = None
     content_type: str
     size_bytes: int
     inline: bool
+
+
+class AttachmentText(BaseModel):
+    """read_attachment 도구의 응답. 첨부 문서에서 뽑은 글자."""
+
+    id: str
+    part: str
+    filename: str | None = None
+    format: Literal["pdf", "xlsx", "csv", "txt"]
+    text: str
+    total_chars: int  # 뽑은 글자 전체 길이
+    truncated: bool
+    next_offset: int | None = None
+    # False면 쪽·셀·글자·시간 상한 때문에 문서 앞부분만 뽑았다(next_offset으로도 더 못 읽는다).
+    complete: bool
+    pages: int | None = None  # PDF 전체 쪽 수
 
 
 class Message(MessageSummary):

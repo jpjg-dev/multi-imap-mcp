@@ -66,8 +66,10 @@ def test_image_only_mail():
     parts = {a.part: a for a in body.attachments}
     assert parts["2"].content_type == "image/png" and parts["2"].inline is True
     assert parts["3"].filename == "명세서.pdf" and parts["3"].inline is False
-    content_type, data = parser.find_part(image_only_mail(), "2")
-    assert content_type == "image/png" and data.startswith(b"\x89PNG")
+    found = parser.find_part(image_only_mail(), "2")
+    assert found.content_type == "image/png" and found.data.startswith(b"\x89PNG")
+    pdf = parser.find_part(image_only_mail(), "3")
+    assert pdf.filename == "명세서.pdf" and pdf.content_type == "application/pdf"
     assert parser.find_part(image_only_mail(), "9") is None
 
 

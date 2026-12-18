@@ -173,7 +173,7 @@ def document_mail() -> bytes:
         + part("application/pdf", "견적서.pdf", pdf)
         + part("application/octet-stream", "견적.xlsx", xlsx)
         + part("text/csv; charset=euc-kr", "목록.csv", csv)
-        + part("text/plain; charset=utf-8", "메모.txt", "메모 내용".encode())
+        + part("text/plain; charset=utf-8", "메모.txt", ("메모 내용\n" * 200).encode())
         + part("application/zip", "묶음.zip", b"PK\x05\x06" + b"\x00" * 18)
         + "--B--\r\n"
     ).encode("utf-8")

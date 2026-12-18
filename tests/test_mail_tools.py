@@ -12,7 +12,15 @@ import pytest
 from pydantic import SecretStr
 from starlette.testclient import TestClient
 
-from fakes import T0, FakeGateway, html_only_mail, image_only_mail, mailbox, plain_mail
+from fakes import (
+    T0,
+    FakeGateway,
+    document_mail,
+    html_only_mail,
+    image_only_mail,
+    mailbox,
+    plain_mail,
+)
 from multi_imap_mcp.config import AccountRegistry, Limits, ServerSettings
 from multi_imap_mcp.ids import MessageIdCodec, MessageRef
 from multi_imap_mcp.imap_client import ImapError
@@ -61,12 +69,14 @@ def default_mailboxes():
 class Harness:
     """테스트 클라이언트와 가짜 게이트웨이를 묶어 도구 호출을 짧게 쓰게 한다."""
 
-    def __init__(self, gateway: FakeGateway, env=None, allow: str | None = None) -> None:
+    def __init__(
+        self, gateway: FakeGateway, env=None, allow: str | None = None, limits=None
+    ) -> None:
         self.gateway = gateway
         registry = AccountRegistry.from_env(env or ENV)
         policy = AccessPolicy.from_registry(registry, allow)
         settings = ServerSettings(_env_file=None, mcp_api_key=SecretStr(TOKEN))
-        mail = MailService(registry, gateway, policy, Limits())
+        mail = MailService(registry, gateway, policy, limits or Limits())
         app = McpApplication(
             settings,
             AccountService(registry, gateway),
@@ -123,7 +133,7 @@ def ids_by_subject(h: Harness, **kwargs) -> dict[str, str]:
 # --- 도구 목록 ---
 
 
-def test_tools_list_has_five_read_only_tools(h):
+def test_tools_list_has_six_read_only_tools(h):
     tools = h.rpc("tools/list", {})["tools"]
     assert {t["name"] for t in tools} == {
         "list_accounts",
@@ -131,6 +141,7 @@ def test_tools_list_has_five_read_only_tools(h):
         "search_messages",
         "get_messages",
         "get_attachment",
+        "read_attachment",
     }
     for tool in tools:
         assert tool["annotations"]["readOnlyHint"] is True
@@ -413,6 +424,97 @@ def test_get_attachment_too_large():
     with harness.client:
         image_id = ids_by_subject(harness)["image"]
         assert "too_large" in harness.error("get_attachment", id=image_id, part="2")
+
+
+# --- read_attachment ---
+
+
+@pytest.fixture
+def docs(caplog):
+    """첨부 문서 메일이 든 받은편지함. 끝나면 로그에 첨부 이름·내용이 없는지 본다."""
+    caplog.set_level(logging.DEBUG)
+    mailboxes = default_mailboxes()
+    mailboxes["kakao"]["INBOX"] = mailbox(document_mail())
+    harness = Harness(FakeGateway(mailboxes))
+    with harness.client:
+        harness.doc_id = ids_by_subject(harness)["docs"]
+        yield harness
+    for leaked in ("견적서", "노트북", "사과", "Quote", "메모"):
+        assert leaked not in caplog.text
+    assert not any(e[0] == "select" and e[2] for e in harness.gateway.log)
+
+
+def test_attachment_parts_are_listed(docs):
+    message = docs.ok("get_messages", ids=[docs.doc_id])["messages"][0]
+    names = {a["part"]: a["filename"] for a in message["attachments"]}
+    assert names == {
+        "2": "견적서.pdf",
+        "3": "견적.xlsx",
+        "4": "목록.csv",
+        "5": "메모.txt",
+        "6": "묶음.zip",
+    }
+
+
+def test_read_attachment_pdf(docs):
+    data = docs.ok("read_attachment", id=docs.doc_id, part="2")
+    assert data["format"] == "pdf" and data["pages"] == 2 and data["complete"] is True
+    assert data["filename"] == "견적서.pdf" and data["part"] == "2"
+    assert data["text"] == "[1쪽]\nQuote total 1,200,000 KRW\n\n[2쪽]\nDue 2026-12-31"
+    assert data["truncated"] is False and data["next_offset"] is None
+
+
+def test_read_attachment_xlsx_sent_as_octet_stream(docs):
+    data = docs.ok("read_attachment", id=docs.doc_id, part="3")
+    assert data["format"] == "xlsx" and data["pages"] is None
+    # 수식(=SUM)은 계산하지 않고, 저장된 값이 없으니 빈칸이다.
+    assert data["text"] == "[시트: 견적]\n품목\t금액\n노트북\t1200000\n합계"
+
+
+def test_read_attachment_csv_in_euc_kr(docs):
+    data = docs.ok("read_attachment", id=docs.doc_id, part="4")
+    assert data["format"] == "csv" and data["text"] == "이름,수량\n사과,3\n"
+
+
+def test_read_attachment_in_pieces(docs):
+    first = docs.ok("read_attachment", id=docs.doc_id, part="5", max_chars=500)
+    assert first["format"] == "txt" and first["total_chars"] == 1200
+    assert first["truncated"] is True and first["next_offset"] == 500
+    rest = docs.ok("read_attachment", id=docs.doc_id, part="5", max_chars=1000, offset=500)
+    assert rest["truncated"] is False and rest["next_offset"] is None
+    assert first["text"] + rest["text"] == "메모 내용\n" * 200
+
+
+def test_read_attachment_errors(docs):
+    def error(**kwargs) -> str:
+        return docs.error("read_attachment", **{"id": docs.doc_id, **kwargs})
+
+    assert "unsupported_type" in error(part="6")
+    assert "not_found" in error(part="9")
+    assert "invalid_argument" in error(part="2", max_chars=10)
+    assert "invalid_argument" in error(part="2", offset=-1)
+
+
+def test_read_attachment_too_large():
+    mailboxes = default_mailboxes()
+    mailboxes["kakao"]["INBOX"] = mailbox(document_mail())
+    harness = Harness(FakeGateway(mailboxes), limits=Limits(attachment_max_bytes=100))
+    with harness.client:
+        doc_id = ids_by_subject(harness)["docs"]
+        assert "too_large" in harness.error("read_attachment", id=doc_id, part="2")
+        assert harness.ok("read_attachment", id=doc_id, part="4")["format"] == "csv"
+
+
+def test_read_attachment_broken_pdf_and_image(h):
+    image_id = ids_by_subject(h)["image"]
+    # 이 메일의 PDF 첨부는 머리만 있는 깨진 파일이다.
+    assert "extract_failed" in h.error("read_attachment", id=image_id, part="3")
+    assert "unsupported_type" in h.error("read_attachment", id=image_id, part="2")
+
+
+def test_read_attachment_checks_allowed_folder(h):
+    forged = MessageIdCodec().encode(MessageRef("kakao", "비밀", 9, 20))
+    assert "folder_not_allowed" in h.error("read_attachment", id=forged, part="1")
 
 
 # --- 유출 ---

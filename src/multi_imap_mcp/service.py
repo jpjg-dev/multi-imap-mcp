@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 
 import anyio
 
+from .attachment_text import AttachmentTextExtractor, ExtractError
 from .config import Account, AccountRegistry, Limits
 from .ids import CursorCodec, DecodeError, MessageIdCodec, MessageRef, SearchCursor
 from .imap_client import (
@@ -25,13 +26,14 @@ from .imap_client import (
     SearchQuery,
 )
 from .mail_parser import Address as ParsedAddress
-from .mail_parser import HeaderInfo, MessageParser
+from .mail_parser import HeaderInfo, MessageParser, PartContent
 from .models import (
     AccountList,
     AccountMessages,
     AccountStatus,
     Address,
     Attachment,
+    AttachmentText,
     Body,
     Folder,
     FolderList,
@@ -63,6 +65,9 @@ class RequestError(Exception):
     FEATURE_DISABLED = "feature_disabled"  # 이 계정에서 그 기능이 꺼져 있음
     TRASH_NOT_FOUND = "trash_not_found"  # 휴지통 폴더를 찾지 못함(IMAP_<N>_TRASH로 지정 가능)
     ALREADY_IN_FOLDER = "already_in_folder"  # 이미 도착 폴더에 있음
+    ENCRYPTED = "encrypted"  # 암호 걸린 첨부(풀지 않는다)
+    NO_TEXT = "no_text"  # 글자층이 없는 PDF(스캔·사진)
+    EXTRACT_FAILED = "extract_failed"  # 첨부 파일이 깨졌거나 해석할 수 없음
 
     def __init__(self, code: str, detail: str | None = None) -> None:
         # detail은 AI가 인자를 고칠 수 있게 돕는 고정 문구만 넣는다(사용자 데이터 금지).
@@ -192,6 +197,7 @@ class MailService:
         self._policy = policy
         self._limits = limits
         self._parser = parser or MessageParser()
+        self._extractor = AttachmentTextExtractor(limits)
         self._ids = MessageIdCodec()
         self._cursors = CursorCodec()
 
@@ -406,11 +412,7 @@ class MailService:
             raise RequestError(
                 RequestError.INVALID_ARGUMENT, f"ids는 1~{lim.get_messages_max_ids}개"
             )
-        if not lim.body_chars_min <= max_chars <= lim.body_chars_max:
-            raise RequestError(
-                RequestError.INVALID_ARGUMENT,
-                f"max_chars는 {lim.body_chars_min}~{lim.body_chars_max}",
-            )
+        self._check_max_chars(max_chars)
         if offset < 0 or (offset and len(ids) > 1):
             raise RequestError(
                 RequestError.INVALID_ARGUMENT, "offset은 0 이상, ids가 1개일 때만 쓴다"
@@ -488,11 +490,61 @@ class MailService:
 
     async def get_attachment(self, id: str, part: str) -> AttachmentContent:
         """첨부·본문 내 이미지 하나를 가져온다. 1차에서는 이미지만 돌려준다."""
+        found = await self._find_part(id, part)
+        if found.content_type not in self._IMAGE_TYPES:
+            raise RequestError(RequestError.UNSUPPORTED_TYPE)
+        if len(found.data) > self._limits.attachment_max_bytes:
+            raise RequestError(RequestError.TOO_LARGE)
+        return AttachmentContent(content_type=found.content_type, data=found.data)
+
+    # --- read_attachment ---
+
+    async def read_attachment(
+        self, id: str, part: str, max_chars: int | None = None, offset: int = 0
+    ) -> AttachmentText:
+        """첨부 문서(PDF·엑셀·csv·txt)에서 글자를 뽑아 offset부터 max_chars만큼 돌려준다.
+
+        서버가 상태를 기억하지 않으므로 이어 읽을 때마다 첨부를 다시 받아 다시 뽑는다.
+        """
+        lim = self._limits
+        max_chars = lim.body_chars_default if max_chars is None else max_chars
+        self._check_max_chars(max_chars)
+        if offset < 0:
+            raise RequestError(RequestError.INVALID_ARGUMENT, "offset은 0 이상")
+        found = await self._find_part(id, part)
+        if self._extractor.detect(found.content_type, found.filename) is None:
+            raise RequestError(RequestError.UNSUPPORTED_TYPE)
+        if len(found.data) > lim.attachment_max_bytes:
+            raise RequestError(RequestError.TOO_LARGE)
+        try:
+            extracted = await _in_thread(
+                lambda: self._extractor.extract(
+                    found.data, found.content_type, found.filename, found.charset
+                )
+            )
+        except ExtractError as exc:
+            raise RequestError(exc.code) from None
+        chunk, total, next_offset = self._slice(extracted.text, offset, max_chars)
+        return AttachmentText(
+            id=id,
+            part=part.strip(),
+            filename=found.filename,
+            format=extracted.format,
+            text=chunk,
+            total_chars=total,
+            truncated=next_offset is not None,
+            next_offset=next_offset,
+            complete=extracted.complete,
+            pages=extracted.pages,
+        )
+
+    async def _find_part(self, id: str, part: str) -> PartContent:
+        """id의 메일을 받아 부분 번호로 첨부 하나를 찾는다. 허용 폴더 검사를 거친다."""
         ref = self._resolve(id)
         target = self._registry.get(ref.account)
         assert target is not None
 
-        def work() -> tuple[str, bytes] | None:
+        def work() -> PartContent | None:
             with self._gateway.open_session(target) as session:
                 if session.select(ref.folder) != ref.uidvalidity:
                     raise RequestError(RequestError.STALE_ID)
@@ -509,12 +561,7 @@ class MailService:
             raise RequestError(exc.code) from None
         if found is None:
             raise RequestError(RequestError.NOT_FOUND)
-        content_type, data = found
-        if content_type not in self._IMAGE_TYPES:
-            raise RequestError(RequestError.UNSUPPORTED_TYPE)
-        if len(data) > self._limits.attachment_max_bytes:
-            raise RequestError(RequestError.TOO_LARGE)
-        return AttachmentContent(content_type=content_type, data=data)
+        return found
 
     # --- move_messages / trash_messages ---
 
@@ -771,11 +818,7 @@ class MailService:
         """메일 전체를 Message로 만든다. 본문은 offset부터 max_chars만큼 자른다."""
         header = self._parser.parse_header(mail.data)
         parsed = self._parser.parse_body(mail.data)
-        total = len(parsed.text)
-        start = min(offset, total)
-        chunk = parsed.text[start : start + max_chars]
-        end = start + len(chunk)
-        next_offset = end if end < total else None
+        chunk, total, next_offset = self._slice(parsed.text, offset, max_chars)
         attachments = [
             Attachment(
                 part=a.part,
@@ -803,6 +846,23 @@ class MailService:
             ),
             attachments=attachments,
         )
+
+    def _check_max_chars(self, max_chars: int) -> None:
+        lim = self._limits
+        if not lim.body_chars_min <= max_chars <= lim.body_chars_max:
+            raise RequestError(
+                RequestError.INVALID_ARGUMENT,
+                f"max_chars는 {lim.body_chars_min}~{lim.body_chars_max}",
+            )
+
+    @staticmethod
+    def _slice(text: str, offset: int, max_chars: int) -> tuple[str, int, int | None]:
+        """글자를 offset부터 max_chars만큼 자른다. (조각, 전체 길이, 다음 offset)."""
+        total = len(text)
+        start = min(offset, total)
+        chunk = text[start : start + max_chars]
+        end = start + len(chunk)
+        return chunk, total, end if end < total else None
 
     def _summary_fields(
         self, raw_id: str, ref: MessageRef, mail: FetchedMail, header: HeaderInfo
