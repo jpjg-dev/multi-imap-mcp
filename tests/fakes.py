@@ -91,6 +91,94 @@ def image_only_mail() -> bytes:
     ).encode("ascii")
 
 
+def pdf_bytes(*pages: str) -> bytes:
+    """글자층이 있는 PDF. 쪽마다 ASCII 글자 한 줄을 Helvetica로 쓴다. 빈 글자는 빈 쪽이다."""
+    count = len(pages)
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids ["
+        + b" ".join(f"{4 + 2 * i} 0 R".encode() for i in range(count))
+        + f"] /Count {count} >>".encode(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for i, text in enumerate(pages):
+        stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode() if text else b""
+        objects.append(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]"
+            b" /Resources << /Font << /F1 3 0 R >> >>" + f" /Contents {5 + 2 * i} 0 R >>".encode()
+        )
+        objects.append(f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    size = len(objects) + 1
+    out += f"trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(out)
+
+
+def encrypted_pdf(user_password: str, owner_password: str = "owner") -> bytes:
+    """암호를 건 PDF. user_password가 빈 글자면 보기 제한만 걸린 PDF다."""
+    import io
+
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(pdf_bytes("Secret quote"))))
+    writer.encrypt(user_password, owner_password, algorithm="RC4-128")
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def xlsx_bytes(sheets: dict[str, list[list[object]]]) -> bytes:
+    """시트 이름 → 행 목록으로 엑셀 파일을 만든다. '='로 시작하는 글자는 수식이 된다."""
+    import io
+
+    from openpyxl import Workbook
+
+    book = Workbook()
+    book.remove(book.active)
+    for title, rows in sheets.items():
+        sheet = book.create_sheet(title)
+        for row in rows:
+            sheet.append(row)
+    buffer = io.BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+def document_mail() -> bytes:
+    """PDF·엑셀·csv(EUC-KR)·txt 첨부가 있는 메일. 엑셀은 octet-stream으로 보낸다."""
+    pdf = pdf_bytes("Quote total 1,200,000 KRW", "Due 2026-12-31")
+    xlsx = xlsx_bytes({"견적": [["품목", "금액"], ["노트북", 1200000], ["합계", "=SUM(B2)"]]})
+    csv = "이름,수량\r\n사과,3\r\n".encode("euc-kr")
+
+    def part(content_type: str, name: str, data: bytes) -> str:
+        enc = base64.b64encode(name.encode()).decode()
+        return (
+            f"--B\r\nContent-Type: {content_type}\r\n"
+            f'Content-Disposition: attachment; filename="=?utf-8?B?{enc}?="\r\n'
+            "Content-Transfer-Encoding: base64\r\n\r\n" + b64(data)
+        )
+
+    return (
+        "From: vendor@example.com\r\nTo: reader@example.org\r\nSubject: docs\r\n"
+        'MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="B"\r\n\r\n'
+        "--B\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n견적서 보내드립니다.\r\n"
+        + part("application/pdf", "견적서.pdf", pdf)
+        + part("application/octet-stream", "견적.xlsx", xlsx)
+        + part("text/csv; charset=euc-kr", "목록.csv", csv)
+        + part("text/plain; charset=utf-8", "메모.txt", "메모 내용".encode())
+        + part("application/zip", "묶음.zip", b"PK\x05\x06" + b"\x00" * 18)
+        + "--B--\r\n"
+    ).encode("utf-8")
+
+
 @dataclass
 class FakeMail:
     raw: bytes

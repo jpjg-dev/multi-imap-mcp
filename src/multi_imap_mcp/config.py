@@ -219,3 +219,11 @@ class Limits(BaseModel):
     body_chars_max: int = 50000
     # 첨부 이미지 한 개의 최대 크기(바이트). base64로 바뀌면 1.33배가 되어 응답에 실린다.
     attachment_max_bytes: int = 5 * 1024 * 1024
+    # read_attachment가 첨부 문서에서 글자를 뽑을 때의 상한. 외부인이 보낸 파일이라
+    # 처리량을 묶어 둔다. 쪽·셀·글자·시간 상한에 걸리면 거기까지 뽑은 글자만 돌려주고,
+    # 풀린 크기 상한(xlsx는 zip이라 압축 폭탄 대비)에 걸리면 too_large 오류다.
+    attachment_max_pages: int = 300  # PDF 쪽 수
+    attachment_max_cells: int = 200_000  # 엑셀 셀 수(모든 시트 합)
+    attachment_unzipped_max_bytes: int = 50 * 1024 * 1024  # xlsx를 풀었을 때 크기
+    attachment_text_max_chars: int = 1_000_000  # 뽑는 글자 수. 응답은 max_chars씩 나눠 준다
+    attachment_seconds: float = 20.0  # 글자 뽑기 처리 시간
