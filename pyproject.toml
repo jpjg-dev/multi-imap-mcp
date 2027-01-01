@@ -8,7 +8,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "mcp>=2.3,<3",
-    "imapclient>=4.3,<5",
+    "imapclient>=4.3,<6",
     "beautifulsoup4>=4.15",
     "pydantic-settings>=2.16",
     "uvicorn>=0.57",
